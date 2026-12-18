@@ -1,0 +1,6 @@
+{
+  "name": "Ashol Product Shop",
+  "description": "Authentic cosmetics and skincare e-commerce store for Brahmanbaria and all over Bangladesh with Cash on Delivery, bilingual English/Bangla support, and WhatsApp order confirmation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

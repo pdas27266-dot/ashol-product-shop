@@ -1,0 +1,586 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private customer profile, saved Bangladesh delivery address (district, thana, zone), and wishlist items for Ashol Product Shop.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the customer."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Customer display name."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 120,
+          "description": "Customer email address."
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 20,
+          "pattern": "^(|(?:\\+?88)?01[3-9]\\d{8})$",
+          "description": "Saved Bangladesh phone number (optional until set)."
+        },
+        "district": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Saved Bangladesh district."
+        },
+        "thana": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Saved Bangladesh thana or upazila."
+        },
+        "address": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Saved full Bangladesh delivery address."
+        },
+        "deliveryZone": {
+          "type": "string",
+          "enum": ["brahmanbaria", "outside"],
+          "description": "Preferred delivery zone."
+        },
+        "wishlistIds": {
+          "type": "array",
+          "description": "Bounded list (max 50) of saved product IDs."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was last updated."
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "email",
+        "phone",
+        "address",
+        "deliveryZone",
+        "wishlistIds",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Cash on Delivery customer or manual order for Ashol Product Shop.",
+      "type": "object",
+      "properties": {
+        "orderId": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 40,
+          "pattern": "^APS-\\d{6}-\\d{4}$",
+          "description": "Unique human-readable Order ID matching document ID."
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the ordering customer, or 'guest' for guest COD orders."
+        },
+        "customerName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "description": "Recipient full name."
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 11,
+          "maxLength": 20,
+          "pattern": "^(?:\\+?88)?01[3-9]\\d{8}$",
+          "description": "Bangladesh recipient mobile number."
+        },
+        "district": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Bangladesh delivery district."
+        },
+        "thana": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Bangladesh delivery thana/upazila."
+        },
+        "address": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 300,
+          "description": "Full Bangladesh delivery address."
+        },
+        "deliveryZone": {
+          "type": "string",
+          "enum": ["brahmanbaria", "outside"],
+          "description": "Delivery zone: Brahmanbaria or Outside."
+        },
+        "deliveryCharge": {
+          "type": "number",
+          "description": "Delivery charge in BDT (0 to 1000)."
+        },
+        "subtotal": {
+          "type": "number",
+          "description": "Sum of product line totals in BDT."
+        },
+        "total": {
+          "type": "number",
+          "description": "Total Cash on Delivery amount in BDT (subtotal + deliveryCharge)."
+        },
+        "itemCount": {
+          "type": "integer",
+          "description": "Total quantity of items ordered."
+        },
+        "itemLines": {
+          "type": "array",
+          "description": "Bounded list (1 to 25) of formatted itemized order lines."
+        },
+        "items": {
+          "type": "array",
+          "description": "Bounded list (0 to 25) of structured order item snapshots."
+        },
+        "source": {
+          "type": "string",
+          "enum": ["storefront", "manual"],
+          "description": "Origin channel of the order."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "confirmed", "shipped", "delivered", "cancelled"],
+          "description": "Current lifecycle status of the order."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when order was placed."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when order was last updated."
+        }
+      },
+      "required": [
+        "orderId",
+        "userId",
+        "customerName",
+        "phone",
+        "address",
+        "deliveryZone",
+        "deliveryCharge",
+        "subtotal",
+        "total",
+        "itemCount",
+        "itemLines",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "OrderStatusLookup": {
+      "title": "OrderStatusLookup",
+      "description": "PII-free public parcel status mirror so guests can track an order by exact Order ID without exposing personal details.",
+      "type": "object",
+      "properties": {
+        "orderId": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 40,
+          "pattern": "^APS-\\d{6}-\\d{4}$",
+          "description": "Unique Order ID matching document ID."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "confirmed", "shipped", "delivered", "cancelled"],
+          "description": "Current lifecycle status."
+        },
+        "deliveryZone": {
+          "type": "string",
+          "enum": ["brahmanbaria", "outside"],
+          "description": "Delivery zone."
+        },
+        "total": {
+          "type": "number",
+          "description": "Total COD payable in BDT."
+        },
+        "itemCount": {
+          "type": "integer",
+          "description": "Number of items in parcel."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest status update."
+        }
+      },
+      "required": ["orderId", "status", "deliveryZone", "total", "itemCount", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Public storefront skincare or cosmetics product managed by authorized Admin or Product Moderator.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique product identifier matching document ID."
+        },
+        "slug": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "pattern": "^[a-z0-9_\\-]+$",
+          "description": "URL-safe product slug."
+        },
+        "category": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48,
+          "pattern": "^[a-z0-9_\\-]+$",
+          "description": "Dynamic storefront category ID."
+        },
+        "nameEn": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120,
+          "description": "Product name in English."
+        },
+        "nameBn": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120,
+          "description": "Product name in Bangla."
+        },
+        "packEn": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Pack or size info in English."
+        },
+        "packBn": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Pack or size info in Bangla."
+        },
+        "price": {
+          "type": "number",
+          "description": "Selling price in BDT."
+        },
+        "originalPrice": {
+          "type": "number",
+          "description": "Previous/MRP price in BDT."
+        },
+        "stock": {
+          "type": "integer",
+          "description": "Available units in stock."
+        },
+        "maxStock": {
+          "type": "integer",
+          "description": "Reference stock capacity."
+        },
+        "isFlashSale": {
+          "type": "boolean",
+          "description": "Whether item is featured in Flash Sale."
+        },
+        "imageUrl": {
+          "type": "string",
+          "maxLength": 500000,
+          "description": "Validated image URL or compact compressed data URI (optional)."
+        },
+        "skinTypeEn": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Suitable skin types in English."
+        },
+        "skinTypeBn": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Suitable skin types in Bangla."
+        },
+        "usageGuideEn": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "How-to-use guide in English."
+        },
+        "usageGuideBn": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "How-to-use guide in Bangla."
+        },
+        "descriptionEn": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Product description in English."
+        },
+        "descriptionBn": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Product description in Bangla."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "id",
+        "slug",
+        "category",
+        "nameEn",
+        "nameBn",
+        "packEn",
+        "packBn",
+        "price",
+        "originalPrice",
+        "stock",
+        "maxStock",
+        "isFlashSale",
+        "updatedAt"
+      ]
+    },
+    "AdminProductCost": {
+      "title": "AdminProductCost",
+      "description": "Private wholesale buy price per product for net profit calculation.",
+      "type": "object",
+      "properties": {
+        "productId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Matching Product ID."
+        },
+        "buyPrice": {
+          "type": "number",
+          "description": "Wholesale purchase cost in BDT."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["productId", "buyPrice", "updatedAt"]
+    },
+    "StoreCategory": {
+      "title": "StoreCategory",
+      "description": "Dynamic bilingual product category for Ashol Product Shop.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48,
+          "pattern": "^[a-z0-9_\\-]+$",
+          "description": "URL-safe category ID matching document ID."
+        },
+        "nameEn": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Category name in English."
+        },
+        "nameBn": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Category name in Bangla."
+        },
+        "order": {
+          "type": "integer",
+          "description": "Display sort order."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["id", "nameEn", "nameBn", "order", "updatedAt"]
+    },
+    "HeroBanner": {
+      "title": "HeroBanner",
+      "description": "Customizable bilingual storefront homepage hero carousel slide.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Banner ID matching document ID."
+        },
+        "badgeEn": { "type": "string", "maxLength": 120 },
+        "badgeBn": { "type": "string", "maxLength": 120 },
+        "titleEn": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "titleBn": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "subtitleEn": { "type": "string", "maxLength": 200 },
+        "subtitleBn": { "type": "string", "maxLength": 200 },
+        "ctaEn": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "ctaBn": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "secondaryCtaEn": { "type": "string", "maxLength": 60 },
+        "secondaryCtaBn": { "type": "string", "maxLength": 60 },
+        "actionType": { "type": "string", "enum": ["shop", "category", "whatsapp"] },
+        "targetCategory": { "type": "string", "maxLength": 48 },
+        "imageUrl": { "type": "string", "maxLength": 500000 },
+        "theme": { "type": "string", "enum": ["dark", "light", "orange"] },
+        "active": { "type": "boolean" },
+        "order": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "badgeEn",
+        "badgeBn",
+        "titleEn",
+        "titleBn",
+        "subtitleEn",
+        "subtitleBn",
+        "ctaEn",
+        "ctaBn",
+        "actionType",
+        "theme",
+        "active",
+        "order",
+        "updatedAt"
+      ]
+    },
+    "StoreSettings": {
+      "title": "StoreSettings",
+      "description": "Public storefront announcement, delivery fees, WhatsApp number, SEO metadata, and optional validated analytics IDs.",
+      "type": "object",
+      "properties": {
+        "announcementEn": { "type": "string", "minLength": 5, "maxLength": 220 },
+        "announcementBn": { "type": "string", "minLength": 5, "maxLength": 220 },
+        "brahmanbariaDeliveryFee": { "type": "number" },
+        "outsideDeliveryFee": { "type": "number" },
+        "whatsappNumber": { "type": "string", "minLength": 11, "maxLength": 20 },
+        "lowStockThreshold": { "type": "integer" },
+        "seoTitleEn": { "type": "string", "maxLength": 80 },
+        "seoTitleBn": { "type": "string", "maxLength": 80 },
+        "seoDescriptionEn": { "type": "string", "maxLength": 180 },
+        "seoDescriptionBn": { "type": "string", "maxLength": 180 },
+        "seoKeywords": { "type": "string", "maxLength": 300 },
+        "googleSiteVerification": { "type": "string", "maxLength": 120 },
+        "googleAnalyticsId": { "type": "string", "maxLength": 30 },
+        "facebookPixelId": { "type": "string", "maxLength": 30 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "announcementEn",
+        "announcementBn",
+        "brahmanbariaDeliveryFee",
+        "outsideDeliveryFee",
+        "whatsappNumber",
+        "lowStockThreshold",
+        "updatedAt"
+      ]
+    },
+    "BusinessExpense": {
+      "title": "BusinessExpense",
+      "description": "Admin business expense ledger entry for net profit tracking.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "category": { "type": "string", "enum": ["packaging", "marketing", "courier", "restock", "other"] },
+        "amount": { "type": "number" },
+        "dateIso": { "type": "string", "minLength": 8, "maxLength": 32 },
+        "note": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "category", "amount", "dateIso", "note", "createdAt"]
+    },
+    "ModeratorAccess": {
+      "title": "ModeratorAccess",
+      "description": "Granular moderator role record managed exclusively by Super Admin (pdas27266@gmail.com). Keyed by lowercase email for O(1) Firestore RBAC checks.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 5, "maxLength": 120 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "email": { "type": "string", "format": "email", "minLength": 5, "maxLength": 120 },
+        "roleLabel": { "type": "string", "minLength": 2, "maxLength": 60 },
+        "active": { "type": "boolean" },
+        "manageOrders": { "type": "boolean" },
+        "manageProducts": { "type": "boolean" },
+        "viewFinance": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "fullName",
+        "email",
+        "roleLabel",
+        "active",
+        "manageOrders",
+        "manageProducts",
+        "viewFinance",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private customer profile, saved delivery address, and synced wishlist. Strictly accessible only by the owner."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Cash on Delivery orders. Customers and guests may create pending orders; only the order owner, Super Admin, or authorized Order/Finance Moderator can read or update."
+    },
+    "/orderStatus/{orderId}": {
+      "schema": { "$ref": "#/entities/OrderStatusLookup" },
+      "description": "PII-free public order tracking mirror readable by exact Order ID only (no listing)."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Public storefront product catalog (no wholesale buy cost). Readable by all; writable by Super Admin or active Product Moderator."
+    },
+    "/adminProductCosts/{productId}": {
+      "schema": { "$ref": "#/entities/AdminProductCost" },
+      "description": "Private wholesale product costs. Strictly readable/writable by Super Admin or active Product/Finance Moderator."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/StoreCategory" },
+      "description": "Dynamic bilingual product categories. Public read; Super Admin or active Product Moderator write."
+    },
+    "/heroBanners/{bannerId}": {
+      "schema": { "$ref": "#/entities/HeroBanner" },
+      "description": "Customizable storefront hero carousel banners. Public read; Super Admin or active Product Moderator write."
+    },
+    "/storeSettings/{docId}": {
+      "schema": { "$ref": "#/entities/StoreSettings" },
+      "description": "Storefront announcement, delivery fees, WhatsApp contact, and SEO settings ('public' doc). Public read; strictly Super Admin write."
+    },
+    "/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/BusinessExpense" },
+      "description": "Business expense ledger. Strictly readable/writable by Super Admin or active Finance Moderator."
+    },
+    "/moderators/{modEmail}": {
+      "schema": { "$ref": "#/entities/ModeratorAccess" },
+      "description": "Role-based moderator permissions keyed by lowercase email. Strictly managed by Super Admin; a signed-in user may only read their own document."
+    }
+  }
+}
