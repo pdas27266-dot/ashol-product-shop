@@ -26,7 +26,7 @@ import {
   where,
   type Timestamp,
 } from 'firebase/firestore';
-import firebaseConfig from '../firebase-applet-config.json';
+import { firebaseConfig } from './firebaseConfig';
 import type {
   AdminExpense,
   AdminModerator,

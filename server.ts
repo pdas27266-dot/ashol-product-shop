@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Request, type Response, type NextFunction } from 'express';
+import { firebaseConfig } from './src/firebaseConfig.ts';
 import {
   DEFAULT_CATEGORIES,
   DEFAULT_HERO_BANNERS,
@@ -136,7 +137,17 @@ interface AuthedRequest extends Request {
   panelAccess?: PanelAccessProfile;
 }
 
-const PORT = Number(process.env.PORT || 3000);
+function resolveServerPort(): number {
+  const portArgIdx = process.argv.indexOf('--port');
+  if (portArgIdx !== -1 && process.argv[portArgIdx + 1]) {
+    const parsed = Number(process.argv[portArgIdx + 1]);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  const envPort = Number(process.env.PORT);
+  return Number.isFinite(envPort) && envPort > 0 ? envPort : 3000;
+}
+
+const PORT = resolveServerPort();
 const SESSION_SECRET =
   process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length >= 16
     ? process.env.SESSION_SECRET.trim()
@@ -263,14 +274,10 @@ function stripBuyPrice(product: Product): Product {
 }
 
 function loadFirebaseProjectId(): string | null {
-  try {
-    const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-    if (!fs.existsSync(configPath)) return null;
-    const raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { projectId?: unknown };
-    return typeof raw.projectId === 'string' && raw.projectId.trim() ? raw.projectId.trim() : null;
-  } catch {
-    return null;
+  if (typeof firebaseConfig.projectId === 'string' && firebaseConfig.projectId.trim()) {
+    return firebaseConfig.projectId.trim();
   }
+  return null;
 }
 
 const FIREBASE_PROJECT_ID = loadFirebaseProjectId();
@@ -951,6 +958,11 @@ app.use(express.json({ limit: '3mb' }));
     authAttempts.set(ip, recent);
     next();
   }
+
+  // GET /api/health (Fast liveness check)
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
 
   // GET /api/products (Public Storefront Catalog — strictly omits wholesale buyPrice)
   app.get('/api/products', (_req: Request, res: Response) => {
@@ -2585,19 +2597,51 @@ function mountProductionStatic(targetApp: express.Express): void {
 
 async function startServer(): Promise<void> {
   if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+    let viteMiddleware: express.RequestHandler | null = null;
+    let viteInitError: Error | null = null;
+
+    const httpServer = app.listen(PORT, '0.0.0.0', () => {
+      console.log(`Ashol Product Shop server listening on http://0.0.0.0:${PORT}`);
     });
-    app.use(vite.middlewares);
+
+    const viteReady = (async () => {
+      try {
+        const { createServer: createViteServer } = await import('vite');
+        const vite = await createViteServer({
+          server: {
+            middlewareMode: true,
+            hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+          },
+          appType: 'spa',
+        });
+        viteMiddleware = vite.middlewares;
+      } catch (err) {
+        viteInitError = err instanceof Error ? err : new Error(String(err));
+        console.error('Failed to initialize Vite dev middleware:', viteInitError);
+      }
+    })();
+
+    app.use((req, res, next) => {
+      if (viteMiddleware) {
+        viteMiddleware(req, res, next);
+        return;
+      }
+      viteReady
+        .then(() => {
+          if (viteMiddleware) {
+            viteMiddleware(req, res, next);
+          } else {
+            res.status(503).send(viteInitError?.message || 'Dev server initializing...');
+          }
+        })
+        .catch(next);
+    });
   } else {
     mountProductionStatic(app);
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`Ashol Product Shop server listening on http://0.0.0.0:${PORT}`);
+    });
   }
-
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Ashol Product Shop server listening on http://0.0.0.0:${PORT}`);
-  });
 }
 
 if (process.env.VERCEL) {

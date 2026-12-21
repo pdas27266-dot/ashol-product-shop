@@ -1161,8 +1161,28 @@ export default function App() {
       setPasswordSession(null);
       setAuthModalOpen(false);
     } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
       const msg = err instanceof Error ? err.message : '';
-      if (!msg.includes('popup-closed-by-user')) {
+      const combined = `${code} ${msg}`;
+      if (combined.includes('popup-closed-by-user') || combined.includes('cancelled-popup-request')) {
+        // User intentionally closed the popup
+      } else if (combined.includes('unauthorized-domain')) {
+        const host = typeof window !== 'undefined' ? window.location.hostname : '';
+        setAuthError(
+          lang === 'bn'
+            ? `এই ডোমেইন (${host}) Firebase-এ অনুমোদিত নয়। আপনার নিজস্ব Firebase প্রজেক্টের Authorized Domains-এ শুধু "${host}" (https:// ছাড়া) যুক্ত করুন।`
+            : `This domain (${host}) is not authorized in Firebase Auth. Add "${host}" (without https://) to Authorized Domains in your own Firebase project.`
+        );
+      } else if (combined.includes('popup-blocked')) {
+        setAuthError(
+          lang === 'bn'
+            ? 'ব্রাউজার পপ-আপ ব্লক করেছে। পপ-আপ চালু করে আবার চেষ্টা করুন।'
+            : 'Browser blocked the sign-in popup. Please allow popups and try again.'
+        );
+      } else {
         setAuthError(
           lang === 'bn'
             ? 'গুগল সাইন ইন সম্পন্ন হয়নি। আবার চেষ্টা করুন।'

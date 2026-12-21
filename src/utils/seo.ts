@@ -64,7 +64,7 @@ export function escapeHtmlAttr(value: string): string {
 
 export function normalizeSiteOrigin(rawOrigin?: string): string {
   if (!rawOrigin || typeof rawOrigin !== 'string') {
-    return 'https://asholproductshop.com';
+    return 'https://www.asholproductshop.xyz';
   }
   const trimmed = rawOrigin.trim().replace(/\/+$/, '');
   try {
@@ -75,7 +75,7 @@ export function normalizeSiteOrigin(rawOrigin?: string): string {
   } catch {
     // fallback below
   }
-  return 'https://asholproductshop.com';
+  return 'https://www.asholproductshop.xyz';
 }
 
 export function resolveAbsoluteAssetUrl(
