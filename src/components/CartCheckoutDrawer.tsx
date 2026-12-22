@@ -1,16 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   MapPin,
   Minus,
   Plus,
   ShieldCheck,
   ShoppingBag,
+  Tag,
   Trash2,
   Truck,
   X,
 } from 'lucide-react';
 import type {
+  AdminCoupon,
   CartLineItem,
   CheckoutFormInput,
   CheckoutValidationErrors,
@@ -22,14 +25,19 @@ import {
   calculateOrderTotals,
   formatBdt,
   formatFullDeliveryAddress,
+  isValidBangladeshPhone,
   toLocalizedDigits,
   validateCheckoutForm,
 } from '../utils/commerce';
+import { evaluateExtendedCoupon } from '../utils/erpEngine';
 import { getDeliveryZoneForDistrict } from '../data/bangladeshLocations';
 import { ProductArtwork } from './ProductArtwork';
 import { BangladeshLocationPicker } from './BangladeshLocationPicker';
 
-export type CheckoutSubmissionPayload = CheckoutFormInput;
+export interface CheckoutSubmissionPayload extends CheckoutFormInput {
+  discountAmount?: number;
+  taxAmount?: number;
+}
 
 interface CartCheckoutDrawerProps {
   open: boolean;
@@ -38,10 +46,25 @@ interface CartCheckoutDrawerProps {
   lines: CartLineItem[];
   initialForm: CheckoutFormInput;
   deliveryFees?: { brahmanbaria: number; outside: number };
+  coupons?: AdminCoupon[];
+  taxRatePercent?: number;
+  fraudError?: string | null;
   submitting: boolean;
   onClose: () => void;
   onUpdateQty: (productId: string, nextQty: number) => void;
   onRemoveItem: (productId: string) => void;
+  onCaptureIncompleteOrder?: (draft: {
+    customerName: string;
+    phone: string;
+    district?: string;
+    thana?: string;
+    address?: string;
+    deliveryZone: DeliveryZone;
+    subtotal: number;
+    deliveryCharge: number;
+    total: number;
+    lines: CartLineItem[];
+  }) => void;
   onSubmitOrder: (form: CheckoutSubmissionPayload) => Promise<void>;
 }
 
@@ -52,10 +75,14 @@ export function CartCheckoutDrawer({
   lines,
   initialForm,
   deliveryFees,
+  coupons = [],
+  taxRatePercent = 0,
+  fraudError,
   submitting,
   onClose,
   onUpdateQty,
   onRemoveItem,
+  onCaptureIncompleteOrder,
   onSubmitOrder,
 }: CartCheckoutDrawerProps) {
   const [customerName, setCustomerName] = useState(initialForm.customerName);
@@ -63,11 +90,17 @@ export function CartCheckoutDrawer({
   const [district, setDistrict] = useState(initialForm.district || 'Brahmanbaria');
   const [thana, setThana] = useState(initialForm.thana || '');
   const [address, setAddress] = useState(initialForm.address);
+  const [orderNote, setOrderNote] = useState('');
   const [deliveryZone, setDeliveryZone] = useState<DeliveryZone>(
     initialForm.district
       ? getDeliveryZoneForDistrict(initialForm.district)
       : initialForm.deliveryZone
   );
+  const [couponInput, setCouponInput] = useState('');
+  const [appliedCoupon, setAppliedCoupon] = useState<{ code: string; discountAmount: number } | null>(
+    null
+  );
+  const [couponError, setCouponError] = useState<string | null>(null);
   const [errors, setErrors] = useState<CheckoutValidationErrors>({});
 
   useEffect(() => {
@@ -79,6 +112,10 @@ export function CartCheckoutDrawer({
     setDistrict(initDistrict);
     setThana(initialForm.thana || '');
     setAddress(initialForm.address);
+    setOrderNote('');
+    setCouponInput('');
+    setAppliedCoupon(null);
+    setCouponError(null);
     setDeliveryZone(
       initDistrict ? getDeliveryZoneForDistrict(initDistrict) : initialForm.deliveryZone
     );
@@ -106,22 +143,75 @@ export function CartCheckoutDrawer({
   const brahmanbariaFee = deliveryFees?.brahmanbaria ?? 70;
   const outsideFee = deliveryFees?.outside ?? 120;
   const effectiveDeliveryCharge =
-    lines.length === 0
-      ? 0
-      : deliveryZone === 'outside'
-        ? outsideFee
-        : brahmanbariaFee;
+    lines.length === 0 ? 0 : deliveryZone === 'outside' ? outsideFee : brahmanbariaFee;
+
+  // Re-evaluate coupon if subtotal changes
+  const activeDiscount = appliedCoupon
+    ? Math.min(appliedCoupon.discountAmount, Math.max(0, baseTotals.subtotal - 1))
+    : 0;
+  const taxableSubtotal = Math.max(0, baseTotals.subtotal - activeDiscount);
+  const taxAmount =
+    taxRatePercent > 0 ? Math.round((taxableSubtotal * Math.min(30, taxRatePercent)) / 100) : 0;
+
+  // Auto-capture incomplete order once valid BD phone & name are entered
+  useEffect(() => {
+    if (!open || !onCaptureIncompleteOrder || lines.length === 0) return;
+    if (customerName.trim().length < 2 || !isValidBangladeshPhone(phone)) return;
+    const timer = window.setTimeout(() => {
+      onCaptureIncompleteOrder({
+        customerName: customerName.trim(),
+        phone: phone.trim(),
+        district: district.trim() || undefined,
+        thana: thana.trim() || undefined,
+        address: address.trim() || undefined,
+        deliveryZone,
+        subtotal: baseTotals.subtotal,
+        deliveryCharge: effectiveDeliveryCharge,
+        total: taxableSubtotal + taxAmount + effectiveDeliveryCharge,
+        lines,
+      });
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [
+    address,
+    baseTotals.subtotal,
+    customerName,
+    deliveryZone,
+    district,
+    effectiveDeliveryCharge,
+    lines,
+    onCaptureIncompleteOrder,
+    open,
+    phone,
+    taxAmount,
+    taxableSubtotal,
+    thana,
+  ]);
 
   if (!open) return null;
 
   const totals = {
     itemCount: baseTotals.itemCount,
     subtotal: baseTotals.subtotal,
+    discountAmount: activeDiscount,
+    taxAmount,
     deliveryCharge: effectiveDeliveryCharge,
-    total: baseTotals.subtotal + effectiveDeliveryCharge,
+    total: taxableSubtotal + taxAmount + effectiveDeliveryCharge,
   };
 
   const stepNum = (n: number) => toLocalizedDigits(n, lang);
+
+  const handleApplyCoupon = () => {
+    setCouponError(null);
+    const res = evaluateExtendedCoupon(coupons, couponInput, baseTotals.subtotal);
+    if (!res.valid || !res.coupon) {
+      setAppliedCoupon(null);
+      setCouponError(lang === 'bn' ? res.reasonBn || res.reasonEn || 'Invalid coupon' : res.reasonEn || 'Invalid coupon');
+      return;
+    }
+    setAppliedCoupon({ code: res.coupon.code, discountAmount: res.discountAmount });
+    setCouponInput(res.coupon.code);
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -145,6 +235,10 @@ export function CartCheckoutDrawer({
       thana: thana.trim(),
       address: fullAddress,
       deliveryZone,
+      couponCode: appliedCoupon?.code,
+      discountAmount: activeDiscount || undefined,
+      taxAmount: taxAmount || undefined,
+      orderNote: orderNote.trim() || undefined,
     });
   };
 
@@ -211,11 +305,22 @@ export function CartCheckoutDrawer({
         ) : (
           <form onSubmit={handleSubmit} noValidate className="flex-1 flex flex-col min-h-0">
             <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-4 space-y-5">
+              {/* Fraud Protection Error Alert */}
+              {fraudError && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-red-50 border border-red-200 flex items-start gap-2 text-xs font-semibold text-red-700"
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{fraudError}</span>
+                </div>
+              )}
+
               {/* Cart Items List */}
               <div className="space-y-2.5">
-                {lines.map(({ product, quantity, lineTotal }) => (
+                {lines.map(({ product, quantity, lineTotal, selectedSize, selectedColor }) => (
                   <div
-                    key={product.id}
+                    key={`${product.id}-${selectedSize || ''}-${selectedColor || ''}`}
                     className="flex gap-3 p-3 rounded-2xl bg-[#F8FAFC] border border-slate-200/80"
                   >
                     <div className="w-20 h-16 rounded-xl overflow-hidden bg-white border border-slate-200/60 shrink-0">
@@ -229,6 +334,8 @@ export function CartCheckoutDrawer({
                           </h3>
                           <p className="text-[11px] text-slate-500 truncate">
                             {product.packInfo[lang]}
+                            {selectedSize ? ` · ${selectedSize}` : ''}
+                            {selectedColor ? ` · ${selectedColor}` : ''}
                           </p>
                         </div>
                         <button
@@ -275,7 +382,66 @@ export function CartCheckoutDrawer({
                 ))}
               </div>
 
-              {/* Simple Numbered Cash-on-Delivery Form (Beginner-Friendly) */}
+              {/* Coupon & Promo Code Box */}
+              {coupons.some((c) => c.active) && (
+                <div className="p-3 rounded-xl bg-[#F8FAFC] border border-slate-200/80 space-y-2">
+                  <label
+                    htmlFor="checkout-coupon-input"
+                    className="text-xs font-bold text-[#111827] flex items-center gap-1.5"
+                  >
+                    <Tag className="w-3.5 h-3.5 text-[#F97316]" />
+                    <span>{lang === 'bn' ? 'ডিসকাউন্ট কুপন কোড (যদি থাকে)' : 'Discount Coupon Code (Optional)'}</span>
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      id="checkout-coupon-input"
+                      type="text"
+                      value={couponInput}
+                      onChange={(e) => {
+                        setCouponInput(e.target.value.toUpperCase());
+                        setCouponError(null);
+                      }}
+                      placeholder="e.g. ASHOL10"
+                      className="flex-1 min-w-0 px-3 py-2 rounded-lg border border-slate-200 bg-white text-xs font-mono uppercase focus:outline-none focus:border-[#F97316]"
+                    />
+                    {appliedCoupon ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAppliedCoupon(null);
+                          setCouponInput('');
+                        }}
+                        className="px-3 py-2 rounded-lg border border-slate-300 text-xs font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                      >
+                        {lang === 'bn' ? 'বাদ দিন' : 'Remove'}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleApplyCoupon}
+                        className="px-3.5 py-2 rounded-lg bg-[#111827] hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
+                      >
+                        {lang === 'bn' ? 'প্রয়োগ করুন' : 'Apply'}
+                      </button>
+                    )}
+                  </div>
+                  {appliedCoupon && (
+                    <p className="text-[11px] font-semibold text-emerald-700">
+                      ✓ {appliedCoupon.code}{' '}
+                      {lang === 'bn'
+                        ? `প্রয়োগ হয়েছে — ${formatBdt(activeDiscount, lang)} ছাড়!`
+                        : `applied — you save ${formatBdt(activeDiscount, lang)}!`}
+                    </p>
+                  )}
+                  {couponError && (
+                    <p className="text-[11px] font-semibold text-red-600" role="alert">
+                      {couponError}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* Simple Numbered Cash-on-Delivery Form */}
               <div className="pt-3 border-t border-slate-200 space-y-4">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -425,6 +591,26 @@ export function CartCheckoutDrawer({
                     </p>
                   )}
                 </div>
+
+                {/* Optional Delivery Note */}
+                <div>
+                  <label htmlFor="cod-note" className="block mb-1 text-xs font-bold text-slate-600">
+                    {lang === 'bn' ? 'অর্ডার নোট (ঐচ্ছিক)' : 'Delivery Note (Optional)'}
+                  </label>
+                  <input
+                    id="cod-note"
+                    type="text"
+                    maxLength={180}
+                    value={orderNote}
+                    onChange={(e) => setOrderNote(e.target.value)}
+                    placeholder={
+                      lang === 'bn'
+                        ? 'যেমন: বিকাল ৪টার পর কল করবেন'
+                        : 'e.g. Call before delivery after 4 PM'
+                    }
+                    className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-xs bg-white focus:outline-none focus:border-[#F97316]"
+                  />
+                </div>
               </div>
             </div>
 
@@ -437,6 +623,22 @@ export function CartCheckoutDrawer({
                     {formatBdt(totals.subtotal, lang)}
                   </span>
                 </div>
+                {totals.discountAmount > 0 && (
+                  <div className="flex items-center justify-between text-emerald-700 font-semibold">
+                    <span>
+                      {lang === 'bn' ? 'কুপন ছাড়' : 'Coupon Discount'} ({appliedCoupon?.code})
+                    </span>
+                    <span className="tabular-nums">-{formatBdt(totals.discountAmount, lang)}</span>
+                  </div>
+                )}
+                {totals.taxAmount > 0 && (
+                  <div className="flex items-center justify-between text-slate-600">
+                    <span>
+                      {lang === 'bn' ? 'ভ্যাট/ট্যাক্স' : 'Tax'} ({taxRatePercent}%)
+                    </span>
+                    <span className="tabular-nums">{formatBdt(totals.taxAmount, lang)}</span>
+                  </div>
+                )}
                 <div className="flex items-center justify-between text-slate-600">
                   <span className="inline-flex items-center gap-1">
                     <MapPin className="w-3.5 h-3.5 text-[#F97316]" />

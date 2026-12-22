@@ -61,8 +61,21 @@ function AdminProductModalInner({
     editingProduct ? String(editingProduct.originalPrice) : '300'
   );
   const [stock, setStock] = useState(editingProduct ? String(editingProduct.stock) : '20');
+  const [reorderLevel, setReorderLevel] = useState(
+    editingProduct?.reorderLevel !== undefined ? String(editingProduct.reorderLevel) : '10'
+  );
+  const [sku, setSku] = useState(editingProduct?.sku || '');
+  const [slug, setSlug] = useState(editingProduct?.slug || '');
   const [isFlashSale, setIsFlashSale] = useState(editingProduct?.isFlashSale ?? true);
+  const [published, setPublished] = useState(editingProduct?.published !== false);
+  const [featured, setFeatured] = useState(Boolean(editingProduct?.featured));
+  const [bestSeller, setBestSeller] = useState(Boolean(editingProduct?.bestSeller));
   const [imageUrl, setImageUrl] = useState(editingProduct?.imageUrl || '');
+  const [galleryText, setGalleryText] = useState((editingProduct?.galleryImages || []).join(', '));
+  const [sizesText, setSizesText] = useState((editingProduct?.variants?.sizes || []).join(', '));
+  const [colorsText, setColorsText] = useState((editingProduct?.variants?.colors || []).join(', '));
+  const [seoTitle, setSeoTitle] = useState(editingProduct?.seoTitle || '');
+  const [seoDescription, setSeoDescription] = useState(editingProduct?.seoDescription || '');
   const [skinTypeEn, setSkinTypeEn] = useState(editingProduct?.skinType.en || '');
   const [usageGuideEn, setUsageGuideEn] = useState(editingProduct?.usageGuide.en || '');
   const [error, setError] = useState<string | null>(null);
@@ -133,7 +146,6 @@ function AdminProductModalInner({
     reader.onload = () => {
       const dataUrl = typeof reader.result === 'string' ? reader.result : '';
       if (!dataUrl) return;
-      // Compress/resize on canvas to keep payload lightweight
       const img = new Image();
       img.onload = () => {
         const maxDim = 720;
@@ -193,9 +205,24 @@ function AdminProductModalInner({
       return;
     }
 
+    const galleryImages = galleryText
+      .split(',')
+      .map((s) => sanitizeProductImageUrl(s.trim()))
+      .filter((s): s is string => Boolean(s));
+    const sizes = sizesText
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const colors = colorsText
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
     try {
       await onSave({
         id: editingProduct?.id,
+        sku: sku.trim() || undefined,
+        slug: slug.trim() || undefined,
         nameEn: nameEn.trim(),
         nameBn: nameBn.trim() || nameEn.trim(),
         category,
@@ -205,8 +232,17 @@ function AdminProductModalInner({
         price: numericSell,
         originalPrice: Math.max(numericSell, numericOld),
         stock: Math.max(0, Math.round(Number(stock) || 0)),
+        reorderLevel: Math.max(1, Math.round(Number(reorderLevel) || 10)),
         isFlashSale,
+        published,
+        featured,
+        bestSeller,
         imageUrl: safeUrl,
+        galleryImages,
+        sizes,
+        colors,
+        seoTitle: seoTitle.trim() || undefined,
+        seoDescription: seoDescription.trim() || undefined,
         skinTypeEn: skinTypeEn.trim() || undefined,
         usageGuideEn: usageGuideEn.trim() || undefined,
       });
@@ -580,6 +616,161 @@ function AdminProductModalInner({
                 placeholder="e.g. Apply gently morning & night"
                 className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-sm bg-white focus:border-[#F97316] focus:outline-none"
               />
+            </div>
+          </div>
+
+          {/* ERP Catalog Details: SKU, Slug, Reorder Level & Visibility */}
+          <div className="rounded-xl border border-slate-200 bg-[#F8FAFC] p-3.5 space-y-3">
+            <p className="text-[11px] font-extrabold uppercase tracking-wider text-slate-600">
+              {lang === 'bn' ? 'SKU, ভ্যারিয়েন্ট, গ্যালারি ও SEO' : 'SKU, Variants, Gallery & SEO'}
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div>
+                <label htmlFor="adm-sku" className="block text-[11px] font-bold text-slate-700 mb-1">
+                  {lang === 'bn' ? 'প্রোডাক্ট SKU' : 'Product SKU'}
+                </label>
+                <input
+                  id="adm-sku"
+                  type="text"
+                  maxLength={40}
+                  value={sku}
+                  onChange={(e) => setSku(e.target.value)}
+                  placeholder="APS-SKU-001"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs bg-white font-mono focus:border-[#F97316] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label htmlFor="adm-slug" className="block text-[11px] font-bold text-slate-700 mb-1">
+                  {lang === 'bn' ? 'URL স্লাগ' : 'URL Slug'}
+                </label>
+                <input
+                  id="adm-slug"
+                  type="text"
+                  maxLength={80}
+                  value={slug}
+                  onChange={(e) => setSlug(e.target.value)}
+                  placeholder="sakura-sleeping-mask"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs bg-white font-mono focus:border-[#F97316] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label htmlFor="adm-reorder" className="block text-[11px] font-bold text-slate-700 mb-1">
+                  {lang === 'bn' ? 'রি-অর্ডার লেভেল' : 'Reorder Level'}
+                </label>
+                <input
+                  id="adm-reorder"
+                  type="number"
+                  min={0}
+                  max={500}
+                  value={reorderLevel}
+                  onChange={(e) => setReorderLevel(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs bg-white tabular-nums focus:border-[#F97316] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div>
+                <label htmlFor="adm-sizes" className="block text-[11px] font-bold text-slate-700 mb-1">
+                  {lang === 'bn' ? 'সাইজ ভ্যারিয়েন্ট (কমা দিয়ে)' : 'Size Variants (comma separated)'}
+                </label>
+                <input
+                  id="adm-sizes"
+                  type="text"
+                  value={sizesText}
+                  onChange={(e) => setSizesText(e.target.value)}
+                  placeholder="50ml, 100ml, Family Pack"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs bg-white focus:border-[#F97316] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label htmlFor="adm-colors" className="block text-[11px] font-bold text-slate-700 mb-1">
+                  {lang === 'bn' ? 'রঙ / শেড ভ্যারিয়েন্ট (কমা দিয়ে)' : 'Color / Shade Variants (comma separated)'}
+                </label>
+                <input
+                  id="adm-colors"
+                  type="text"
+                  value={colorsText}
+                  onChange={(e) => setColorsText(e.target.value)}
+                  placeholder="Natural, Sakura Pink, Rose"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs bg-white focus:border-[#F97316] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label htmlFor="adm-gallery" className="block text-[11px] font-bold text-slate-700 mb-1">
+                {lang === 'bn' ? 'অতিরিক্ত গ্যালারি ছবির লিংক (প্রতি লাইনে একটি)' : 'Extra Gallery Image URLs (one per line)'}
+              </label>
+              <textarea
+                id="adm-gallery"
+                rows={2}
+                value={galleryText}
+                onChange={(e) => setGalleryText(e.target.value)}
+                placeholder="https://example.com/image-2.jpg"
+                className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs bg-white focus:border-[#F97316] focus:outline-none"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div>
+                <label htmlFor="adm-seo-title" className="block text-[11px] font-bold text-slate-700 mb-1">
+                  {lang === 'bn' ? 'SEO টাইটেল (ঐচ্ছিক)' : 'Product SEO Title (Optional)'}
+                </label>
+                <input
+                  id="adm-seo-title"
+                  type="text"
+                  maxLength={120}
+                  value={seoTitle}
+                  onChange={(e) => setSeoTitle(e.target.value)}
+                  placeholder="Buy Original Sakura Mask in Bangladesh"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs bg-white focus:border-[#F97316] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label htmlFor="adm-seo-desc" className="block text-[11px] font-bold text-slate-700 mb-1">
+                  {lang === 'bn' ? 'SEO ডিসক্রিপশন (ঐচ্ছিক)' : 'Product SEO Description (Optional)'}
+                </label>
+                <input
+                  id="adm-seo-desc"
+                  type="text"
+                  maxLength={200}
+                  value={seoDescription}
+                  onChange={(e) => setSeoDescription(e.target.value)}
+                  placeholder="100% authentic sealed skincare with COD delivery."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs bg-white focus:border-[#F97316] focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4 pt-1 text-xs">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none font-bold text-[#111827]">
+                <input
+                  type="checkbox"
+                  checked={published}
+                  onChange={(e) => setPublished(e.target.checked)}
+                  className="w-4 h-4 accent-[#F97316] rounded"
+                />
+                {lang === 'bn' ? 'পাবলিশড (স্টোরে দেখাবে)' : 'Published (Visible)'}
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none font-bold text-[#111827]">
+                <input
+                  type="checkbox"
+                  checked={featured}
+                  onChange={(e) => setFeatured(e.target.checked)}
+                  className="w-4 h-4 accent-[#F97316] rounded"
+                />
+                {lang === 'bn' ? 'ফিচার্ড প্রোডাক্ট' : 'Featured Product'}
+              </label>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none font-bold text-[#111827]">
+                <input
+                  type="checkbox"
+                  checked={bestSeller}
+                  onChange={(e) => setBestSeller(e.target.checked)}
+                  className="w-4 h-4 accent-[#F97316] rounded"
+                />
+                {lang === 'bn' ? 'বেস্ট সেলিং' : 'Best Seller'}
+              </label>
             </div>
           </div>
 

@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   ArrowRight,
   BarChart3,
+  Bell,
+  Calendar,
   Clock,
   Package,
   PackagePlus,
@@ -11,11 +13,11 @@ import {
   Wallet,
 } from 'lucide-react';
 import type {
+  AdminNotificationItem,
   AdminSectionId,
   Language,
   ModeratorPermissions,
   OrderRecord,
-  OrderStatus,
   Product,
   StoreSettings,
 } from '../../types/store';
@@ -25,6 +27,7 @@ import {
   formatSignedBdt,
   type AdminMetricsSummary,
 } from '../../utils/admin';
+import { buildPeriodSalesSummary, CORE_ORDER_STATUS_DEFS } from '../../utils/erpEngine';
 import { formatBdt, toLocalizedDigits } from '../../utils/commerce';
 
 interface AdminOverviewSectionProps {
@@ -34,25 +37,23 @@ interface AdminOverviewSectionProps {
   metrics: AdminMetricsSummary;
   settings: StoreSettings;
   permissions: ModeratorPermissions;
+  notifications?: AdminNotificationItem[];
+  pendingReviewsCount?: number;
+  incompleteOrdersCount?: number;
+  onMarkAllNotificationsRead?: () => void;
   onNavigateSection: (section: AdminSectionId) => void;
   onQuickRestock: (product: Product, addQty: number) => Promise<void>;
   onOpenManualOrder: () => void;
 }
 
-const STATUS_DOT: Record<OrderStatus, string> = {
-  pending: 'bg-amber-500',
-  confirmed: 'bg-blue-600',
-  shipped: 'bg-indigo-600',
-  delivered: 'bg-emerald-600',
-  cancelled: 'bg-red-500',
-};
-
-const STATUS_LABEL: Record<OrderStatus, { en: string; bn: string }> = {
-  pending: { en: 'Pending', bn: 'পেন্ডিং' },
-  confirmed: { en: 'Confirmed', bn: 'কনফার্মড' },
-  shipped: { en: 'Shipped', bn: 'শিপড' },
-  delivered: { en: 'Delivered', bn: 'ডেলিভার্ড' },
-  cancelled: { en: 'Cancelled', bn: 'বাতিল' },
+const COLOR_TO_DOT: Record<string, string> = {
+  amber: 'bg-amber-500',
+  blue: 'bg-blue-600',
+  orange: 'bg-orange-500',
+  purple: 'bg-indigo-600',
+  emerald: 'bg-emerald-600',
+  red: 'bg-red-500',
+  slate: 'bg-slate-500',
 };
 
 export function AdminOverviewSection({
@@ -62,6 +63,10 @@ export function AdminOverviewSection({
   metrics,
   settings,
   permissions,
+  notifications = [],
+  pendingReviewsCount = 0,
+  incompleteOrdersCount = 0,
+  onMarkAllNotificationsRead,
   onNavigateSection,
   onQuickRestock,
   onOpenManualOrder,
@@ -74,7 +79,15 @@ export function AdminOverviewSection({
   const canFinance = permissions.viewFinance;
   const canSeeOrderMetrics = canOrders || canFinance;
 
-  const revenueSeries = useMemo(() => buildRevenueSeries(orders, products, 7), [orders, products]);
+  const activeOrders = useMemo(() => orders.filter((o) => !o.deletedAtIso), [orders]);
+  const revenueSeries = useMemo(
+    () => buildRevenueSeries(activeOrders, products, 7),
+    [activeOrders, products]
+  );
+  const periodSummary = useMemo(
+    () => buildPeriodSalesSummary(activeOrders, products),
+    [activeOrders, products]
+  );
   const inventoryVal = useMemo(
     () => calculateInventoryValuation(products, settings.lowStockThreshold),
     [products, settings.lowStockThreshold]
@@ -90,7 +103,17 @@ export function AdminOverviewSection({
   }, [revenueSeries, canFinance]);
 
   const activeDay = revenueSeries[Math.min(selectedDayIdx, revenueSeries.length - 1)];
-  const recentOrders = useMemo(() => orders.slice(0, 6), [orders]);
+  const recentOrders = useMemo(() => activeOrders.slice(0, 6), [activeOrders]);
+  const unreadNotifs = useMemo(() => notifications.filter((n) => !n.read), [notifications]);
+
+  const statusMeta = (status: string) => {
+    const all = [...CORE_ORDER_STATUS_DEFS, ...(settings.customOrderStatuses || [])];
+    const found = all.find((s) => s.id === status);
+    return {
+      label: found ? (lang === 'bn' ? found.labelBn : found.labelEn) : status,
+      dot: COLOR_TO_DOT[found?.color || 'slate'] || 'bg-slate-500',
+    };
+  };
 
   const handleQuickRestock = async (product: Product) => {
     setRestockingId(product.id);
@@ -103,21 +126,21 @@ export function AdminOverviewSection({
 
   return (
     <div className="space-y-6">
-      {/* Row 1: Role-Aware Executive KPI Strip */}
+      {/* Row 1: Executive KPI Strip (Total, Today, Monthly, Profit) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         {canSeeOrderMetrics && (
           <div className="bg-white rounded-xl border border-gray-200 p-4">
             <div className="flex items-center justify-between text-xs font-semibold text-gray-500 uppercase tracking-wide">
-              <span>{lang === 'bn' ? 'মোট অর্ডার' : 'Total Orders'}</span>
-              <ShoppingBag className="w-4 h-4 text-gray-400" />
+              <span>{lang === 'bn' ? 'আজকের অর্ডার ও বিক্রি' : "Today's Orders & Sales"}</span>
+              <Calendar className="w-4 h-4 text-[#F97316]" />
             </div>
             <p className="mt-2 text-2xl font-extrabold text-[#111827] tabular-nums">
-              {toLocalizedDigits(metrics.totalOrders, lang)}
+              {formatBdt(periodSummary.todaySales, lang)}
             </p>
             <p className="mt-1 text-xs text-gray-500 tabular-nums">
               {lang === 'bn'
-                ? `${toLocalizedDigits(metrics.deliveredOrdersCount, lang)} ডেলিভার্ড · ${toLocalizedDigits(metrics.activeOrdersCount, lang)} সক্রিয়`
-                : `${metrics.deliveredOrdersCount} delivered · ${metrics.activeOrdersCount} active`}
+                ? `${toLocalizedDigits(periodSummary.todayOrders, lang)} অর্ডার আজ · মোট ${toLocalizedDigits(metrics.totalOrders, lang)}`
+                : `${periodSummary.todayOrders} orders today · ${metrics.totalOrders} total`}
             </p>
           </div>
         )}
@@ -125,33 +148,36 @@ export function AdminOverviewSection({
         {canSeeOrderMetrics && (
           <div className="bg-white rounded-xl border border-gray-200 p-4">
             <div className="flex items-center justify-between text-xs font-semibold text-gray-500 uppercase tracking-wide">
-              <span>{lang === 'bn' ? 'পেন্ডিং COD অর্ডার' : 'Pending COD'}</span>
-              <Clock className="w-4 h-4 text-[#F97316]" />
-            </div>
-            <p className="mt-2 text-2xl font-extrabold text-[#EA580C] tabular-nums">
-              {toLocalizedDigits(metrics.pendingOrdersCount, lang)}
-            </p>
-            <p className="mt-1 text-xs text-gray-500 tabular-nums">
-              {lang === 'bn'
-                ? `আদায়যোগ্য: ${formatBdt(metrics.pendingCodTotal, lang)}`
-                : `Collectible: ${formatBdt(metrics.pendingCodTotal, lang)}`}
-            </p>
-          </div>
-        )}
-
-        {canSeeOrderMetrics && (
-          <div className="bg-white rounded-xl border border-gray-200 p-4">
-            <div className="flex items-center justify-between text-xs font-semibold text-gray-500 uppercase tracking-wide">
-              <span>{lang === 'bn' ? 'মোট পণ্য বিক্রি' : 'Gross Product Sales'}</span>
+              <span>{lang === 'bn' ? 'মাসিক বিক্রি (এই মাস)' : 'Monthly Sales'}</span>
               <TrendingUp className="w-4 h-4 text-emerald-600" />
             </div>
             <p className="mt-2 text-2xl font-extrabold text-[#111827] tabular-nums">
-              {formatBdt(metrics.grossProductSales, lang)}
+              {formatBdt(periodSummary.monthSales, lang)}
             </p>
             <p className="mt-1 text-xs text-gray-500 tabular-nums">
               {lang === 'bn'
-                ? `ডেলিভারি ফি: ${formatBdt(metrics.totalDeliveryFees, lang)}`
-                : `Delivery fees: ${formatBdt(metrics.totalDeliveryFees, lang)}`}
+                ? `${toLocalizedDigits(periodSummary.monthOrders, lang)} অর্ডার · মোট রেভিনিউ ${formatBdt(metrics.grossProductSales, lang)}`
+                : `${periodSummary.monthOrders} orders · Total rev ${formatBdt(metrics.grossProductSales, lang)}`}
+            </p>
+          </div>
+        )}
+
+        {canSeeOrderMetrics && (
+          <div className="bg-white rounded-xl border border-gray-200 p-4">
+            <div className="flex items-center justify-between text-xs font-semibold text-gray-500 uppercase tracking-wide">
+              <span>{lang === 'bn' ? 'পেন্ডিং / ডেলিভার্ড / বাতিল' : 'Order Pipeline'}</span>
+              <Clock className="w-4 h-4 text-[#F97316]" />
+            </div>
+            <p className="mt-2 text-2xl font-extrabold text-[#EA580C] tabular-nums">
+              {toLocalizedDigits(metrics.pendingOrdersCount, lang)}{' '}
+              <span className="text-xs font-bold text-gray-500">
+                {lang === 'bn' ? 'পেন্ডিং' : 'pending'}
+              </span>
+            </p>
+            <p className="mt-1 text-xs text-gray-500 tabular-nums">
+              {lang === 'bn'
+                ? `ডেলিভার্ড: ${toLocalizedDigits(metrics.deliveredOrdersCount, lang)} · বাতিল: ${toLocalizedDigits(metrics.cancelledOrdersCount, lang)}`
+                : `Delivered: ${metrics.deliveredOrdersCount} · Cancelled: ${metrics.cancelledOrdersCount}`}
             </p>
           </div>
         )}
@@ -159,7 +185,7 @@ export function AdminOverviewSection({
         {canFinance ? (
           <div className="bg-[#111827] text-white rounded-xl border border-[#111827] p-4">
             <div className="flex items-center justify-between text-xs font-semibold text-gray-300 uppercase tracking-wide">
-              <span>{lang === 'bn' ? 'মোট নেট লাভ' : 'Net Profit'}</span>
+              <span>{lang === 'bn' ? 'মোট নেট লাভ' : 'Total Net Profit'}</span>
               <Wallet className="w-4 h-4 text-[#F97316]" />
             </div>
             <p
@@ -193,124 +219,198 @@ export function AdminOverviewSection({
         )}
       </div>
 
-      {/* Row 2: 7-Day Revenue Chart (Only when Orders or Finance permitted) */}
-      {canSeeOrderMetrics && (
-        <div className="bg-white rounded-xl border border-gray-200 p-5">
-          <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-gray-100">
-            <div>
-              <h2 className="text-sm font-extrabold text-[#111827] flex items-center gap-2">
-                <BarChart3 className="w-4 h-4 text-[#F97316]" />
-                {canFinance
-                  ? lang === 'bn'
-                    ? 'গত ৭ দিনের বিক্রি ও আনুমানিক লাভ'
-                    : 'Last 7 Days Revenue & Est. Profit'
-                  : lang === 'bn'
-                    ? 'গত ৭ দিনের বিক্রি'
-                    : 'Last 7 Days Sales'}
-              </h2>
-              <p className="text-xs text-gray-500 mt-0.5">
+      {/* Actionable Operational Alerts Bar */}
+      {(pendingReviewsCount > 0 || incompleteOrdersCount > 0 || unreadNotifs.length > 0) && (
+        <div className="bg-white rounded-xl border border-gray-200 p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-4 text-xs">
+            <span className="inline-flex items-center gap-1.5 font-extrabold text-[#111827]">
+              <Bell className="w-4 h-4 text-[#F97316]" />
+              {lang === 'bn' ? 'নোটিফিকেশন সেন্টার' : 'Notifications'}
+            </span>
+            {incompleteOrdersCount > 0 && canOrders && (
+              <button
+                type="button"
+                onClick={() => onNavigateSection('incomplete')}
+                className="font-bold text-[#EA580C] hover:underline cursor-pointer"
+              >
                 {lang === 'bn'
-                  ? 'যেকোনো দিনের বারে ক্লিক করে বিস্তারিত দেখুন'
-                  : 'Click or hover any day column for daily breakdown'}
-              </p>
-            </div>
-            <div className="flex items-center gap-4 text-xs text-gray-600">
-              <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-sm bg-[#F97316]" />
-                {lang === 'bn' ? 'বিক্রি' : 'Revenue'}
+                  ? `${toLocalizedDigits(incompleteOrdersCount, lang)}টি অসম্পূর্ণ অর্ডার ফলো-আপ করুন →`
+                  : `${incompleteOrdersCount} incomplete orders to follow up →`}
+              </button>
+            )}
+            {pendingReviewsCount > 0 && canProducts && (
+              <button
+                type="button"
+                onClick={() => onNavigateSection('reviews')}
+                className="font-bold text-blue-700 hover:underline cursor-pointer"
+              >
+                {lang === 'bn'
+                  ? `${toLocalizedDigits(pendingReviewsCount, lang)}টি নতুন রিভিউ অপেক্ষমাণ →`
+                  : `${pendingReviewsCount} new review(s) pending approval →`}
+              </button>
+            )}
+            {unreadNotifs.slice(0, 2).map((n) => (
+              <span key={n.id} className="text-gray-600">
+                • <strong className="text-[#111827]">{n.title}:</strong> {n.detail}
               </span>
-              {canFinance && (
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded-sm bg-[#111827]" />
-                  {lang === 'bn' ? 'লাভ' : 'Est. Profit'}
-                </span>
-              )}
-            </div>
+            ))}
           </div>
+          {unreadNotifs.length > 0 && onMarkAllNotificationsRead && (
+            <button
+              type="button"
+              onClick={onMarkAllNotificationsRead}
+              className="text-xs font-bold text-gray-500 hover:text-[#111827] cursor-pointer"
+            >
+              {lang === 'bn' ? 'সব পড়া হয়েছে' : 'Mark all read'}
+            </button>
+          )}
+        </div>
+      )}
 
-          {activeDay && (
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs bg-[#F8FAFC] border border-gray-100 rounded-lg px-3 py-2">
-              <span className="font-bold text-[#111827]">{activeDay.label}</span>
-              <div className="flex flex-wrap items-center gap-4 tabular-nums">
-                <span className="text-gray-600">
-                  {lang === 'bn' ? 'অর্ডার:' : 'Orders:'}{' '}
-                  <strong className="text-[#111827]">
-                    {toLocalizedDigits(activeDay.ordersCount, lang)}
-                  </strong>
-                </span>
-                <span className="text-gray-600">
-                  {lang === 'bn' ? 'বিক্রি:' : 'Revenue:'}{' '}
-                  <strong className="text-[#EA580C]">{formatBdt(activeDay.revenue, lang)}</strong>
+      {/* Row 2: 7-Day Revenue Chart + Monthly Sales Summary */}
+      {canSeeOrderMetrics && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          <div className="lg:col-span-8 bg-white rounded-xl border border-gray-200 p-5">
+            <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b border-gray-100">
+              <div>
+                <h2 className="text-sm font-extrabold text-[#111827] flex items-center gap-2">
+                  <BarChart3 className="w-4 h-4 text-[#F97316]" />
+                  {canFinance
+                    ? lang === 'bn'
+                      ? 'গত ৭ দিনের বিক্রি ও আনুমানিক লাভ'
+                      : 'Last 7 Days Sales & Est. Profit'
+                    : lang === 'bn'
+                      ? 'গত ৭ দিনের বিক্রি'
+                      : 'Last 7 Days Sales'}
+                </h2>
+              </div>
+              <div className="flex items-center gap-4 text-xs text-gray-600">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-sm bg-[#F97316]" />
+                  {lang === 'bn' ? 'বিক্রি' : 'Sales'}
                 </span>
                 {canFinance && (
-                  <span className="text-gray-600">
-                    {lang === 'bn' ? 'আনুমানিক লাভ:' : 'Est. Profit:'}{' '}
-                    <strong className="text-[#111827]">
-                      {formatSignedBdt(activeDay.profit, lang)}
-                    </strong>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm bg-[#111827]" />
+                    {lang === 'bn' ? 'লাভ' : 'Profit'}
                   </span>
                 )}
               </div>
             </div>
-          )}
 
-          <div className="mt-5 h-48 flex items-end justify-between gap-2 sm:gap-3 border-b border-gray-200 pb-2 px-1">
-            {revenueSeries.map((point, idx) => {
-              const revPct = Math.max(
-                point.revenue > 0 ? 6 : 2,
-                Math.round((point.revenue / maxChartVal) * 100)
-              );
-              const profPct = Math.max(
-                point.profit > 0 ? 6 : 2,
-                Math.round((Math.max(0, point.profit) / maxChartVal) * 100)
-              );
-              const isSelected = idx === selectedDayIdx;
+            {activeDay && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs bg-[#F8FAFC] border border-gray-100 rounded-lg px-3 py-2">
+                <span className="font-bold text-[#111827]">{activeDay.label}</span>
+                <div className="flex flex-wrap items-center gap-4 tabular-nums">
+                  <span className="text-gray-600">
+                    {lang === 'bn' ? 'অর্ডার:' : 'Orders:'}{' '}
+                    <strong className="text-[#111827]">
+                      {toLocalizedDigits(activeDay.ordersCount, lang)}
+                    </strong>
+                  </span>
+                  <span className="text-gray-600">
+                    {lang === 'bn' ? 'বিক্রি:' : 'Sales:'}{' '}
+                    <strong className="text-[#EA580C]">{formatBdt(activeDay.revenue, lang)}</strong>
+                  </span>
+                  {canFinance && (
+                    <span className="text-gray-600">
+                      {lang === 'bn' ? 'লাভ:' : 'Profit:'}{' '}
+                      <strong className="text-[#111827]">
+                        {formatSignedBdt(activeDay.profit, lang)}
+                      </strong>
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
 
-              return (
-                <button
-                  key={point.dateKey}
-                  type="button"
-                  onClick={() => setSelectedDayIdx(idx)}
-                  onMouseEnter={() => setSelectedDayIdx(idx)}
-                  className={`flex-1 h-full flex flex-col items-center justify-end gap-1.5 rounded-t-lg px-1 pt-2 transition-colors ${
-                    isSelected ? 'bg-orange-50/70' : 'hover:bg-gray-50'
-                  }`}
-                  aria-label={`${point.label}: Revenue ${point.revenue}`}
-                >
-                  <div className="w-full flex-1 flex items-end justify-center gap-1 sm:gap-2">
-                    <div
-                      className="w-4 sm:w-6 rounded-t bg-[#F97316] transition-all duration-300"
-                      style={{ height: `${revPct}%` }}
-                    />
-                    {canFinance && (
+            <div className="mt-5 h-44 flex items-end justify-between gap-2 sm:gap-3 border-b border-gray-200 pb-2 px-1">
+              {revenueSeries.map((point, idx) => {
+                const revPct = Math.max(
+                  point.revenue > 0 ? 6 : 2,
+                  Math.round((point.revenue / maxChartVal) * 100)
+                );
+                const profPct = Math.max(
+                  point.profit > 0 ? 6 : 2,
+                  Math.round((Math.max(0, point.profit) / maxChartVal) * 100)
+                );
+                const isSelected = idx === selectedDayIdx;
+
+                return (
+                  <button
+                    key={point.dateKey}
+                    type="button"
+                    onClick={() => setSelectedDayIdx(idx)}
+                    onMouseEnter={() => setSelectedDayIdx(idx)}
+                    className={`flex-1 h-full flex flex-col items-center justify-end gap-1.5 rounded-t-lg px-1 pt-2 transition-colors cursor-pointer ${
+                      isSelected ? 'bg-orange-50/70' : 'hover:bg-gray-50'
+                    }`}
+                    aria-label={`${point.label}: Revenue ${point.revenue}`}
+                  >
+                    <div className="w-full flex-1 flex items-end justify-center gap-1 sm:gap-2">
                       <div
-                        className="w-4 sm:w-6 rounded-t bg-[#111827] transition-all duration-300"
-                        style={{ height: `${profPct}%` }}
+                        className="w-4 sm:w-5 rounded-t bg-[#F97316] transition-all duration-300"
+                        style={{ height: `${revPct}%` }}
                       />
+                      {canFinance && (
+                        <div
+                          className="w-4 sm:w-5 rounded-t bg-[#111827] transition-all duration-300"
+                          style={{ height: `${profPct}%` }}
+                        />
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="mt-2 flex items-center justify-between gap-2 sm:gap-3 px-1">
+              {revenueSeries.map((point, idx) => (
+                <div
+                  key={`lbl-${point.dateKey}`}
+                  className={`flex-1 text-center text-[11px] truncate ${
+                    idx === selectedDayIdx ? 'font-bold text-[#EA580C]' : 'text-gray-500'
+                  }`}
+                >
+                  {point.label}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {/* 6-Month Sales Report */}
+          <div className="lg:col-span-4 bg-white rounded-xl border border-gray-200 p-5">
+            <div className="flex items-center justify-between pb-3 border-b border-gray-100">
+              <h2 className="text-sm font-extrabold text-[#111827] flex items-center gap-1.5">
+                <ShoppingBag className="w-4 h-4 text-[#F97316]" />
+                {lang === 'bn' ? 'মাসিক বিক্রয় রিপোর্ট' : 'Monthly Sales Report'}
+              </h2>
+            </div>
+            <div className="divide-y divide-gray-100 mt-2 text-xs">
+              {periodSummary.monthlySeries.map((m) => (
+                <div key={m.monthKey} className="py-2.5 flex items-center justify-between gap-2 tabular-nums">
+                  <div>
+                    <p className="font-bold text-[#111827]">{m.label}</p>
+                    <p className="text-[11px] text-gray-500">
+                      {toLocalizedDigits(m.orders, lang)} {lang === 'bn' ? 'অর্ডার' : 'orders'}
+                    </p>
+                  </div>
+                  <div className="text-right">
+                    <p className="font-extrabold text-[#111827]">{formatBdt(m.sales, lang)}</p>
+                    {canFinance && (
+                      <p className="text-[11px] font-semibold text-emerald-700">
+                        {formatSignedBdt(m.profit, lang)}
+                      </p>
                     )}
                   </div>
-                </button>
-              );
-            })}
-          </div>
-          <div className="mt-2 flex items-center justify-between gap-2 sm:gap-3 px-1">
-            {revenueSeries.map((point, idx) => (
-              <div
-                key={`lbl-${point.dateKey}`}
-                className={`flex-1 text-center text-[11px] truncate ${
-                  idx === selectedDayIdx ? 'font-bold text-[#EA580C]' : 'text-gray-500'
-                }`}
-              >
-                {point.label}
-              </div>
-            ))}
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       )}
 
       {/* Row 3: Low-Stock Alerts + Recent Orders Table */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* Low-Stock Alerts (Visible when Products permitted) */}
         {canProducts && (
           <div
             className={`${
@@ -327,16 +427,12 @@ export function AdminOverviewSection({
                   {lang === 'bn'
                     ? `থ্রেশহোল্ড: ≤ ${toLocalizedDigits(settings.lowStockThreshold, lang)} পিস`
                     : `Threshold: ≤ ${settings.lowStockThreshold} units`}
-                  {canFinance &&
-                    (lang === 'bn'
-                      ? ` · স্টক মূল্য ${formatBdt(inventoryVal.wholesaleValue, lang)}`
-                      : ` · Stock cost ${formatBdt(inventoryVal.wholesaleValue, lang)}`)}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => onNavigateSection('products')}
-                className="text-xs font-bold text-[#EA580C] hover:underline shrink-0"
+                className="text-xs font-bold text-[#EA580C] hover:underline shrink-0 cursor-pointer"
               >
                 {lang === 'bn' ? 'সব পণ্য' : 'Inventory'}
               </button>
@@ -382,7 +478,7 @@ export function AdminOverviewSection({
                       type="button"
                       disabled={restockingId === product.id}
                       onClick={() => void handleQuickRestock(product)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-gray-200 hover:border-[#F97316] hover:text-[#EA580C] text-[11px] font-bold text-[#111827] bg-white transition-colors shrink-0 disabled:opacity-50"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-gray-200 hover:border-[#F97316] hover:text-[#EA580C] text-[11px] font-bold text-[#111827] bg-white transition-colors shrink-0 disabled:opacity-50 cursor-pointer"
                     >
                       <PackagePlus className="w-3.5 h-3.5" />
                       {restockingId === product.id
@@ -398,7 +494,6 @@ export function AdminOverviewSection({
           </div>
         )}
 
-        {/* Recent Orders Table (Visible when Orders permitted) */}
         {canOrders && (
           <div
             className={`${
@@ -417,7 +512,7 @@ export function AdminOverviewSection({
               <button
                 type="button"
                 onClick={() => onNavigateSection('orders')}
-                className="inline-flex items-center gap-1 text-xs font-bold text-[#EA580C] hover:underline"
+                className="inline-flex items-center gap-1 text-xs font-bold text-[#EA580C] hover:underline cursor-pointer"
               >
                 {lang === 'bn' ? 'সব অর্ডার দেখুন' : 'View All Orders'}
                 <ArrowRight className="w-3.5 h-3.5" />
@@ -432,7 +527,7 @@ export function AdminOverviewSection({
                 <button
                   type="button"
                   onClick={onOpenManualOrder}
-                  className="mt-3 px-3.5 py-2 rounded-lg bg-[#F97316] hover:bg-[#EA580C] text-white text-xs font-bold transition-colors"
+                  className="mt-3 px-3.5 py-2 rounded-lg bg-[#F97316] hover:bg-[#EA580C] text-white text-xs font-bold transition-colors cursor-pointer"
                 >
                   {lang === 'bn' ? '+ ম্যানুয়াল অর্ডার তৈরি করুন' : '+ Create Manual COD Order'}
                 </button>
@@ -449,37 +544,33 @@ export function AdminOverviewSection({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100 text-xs">
-                    {recentOrders.map((order) => (
-                      <tr key={order.orderId} className="hover:bg-[#F8FAFC]">
-                        <td className="py-2.5 pr-3 font-mono font-bold text-[#111827] whitespace-nowrap">
-                          {order.orderId}
-                        </td>
-                        <td className="py-2.5 pr-3">
-                          <div className="font-semibold text-[#111827] truncate max-w-[160px]">
-                            {order.customerName}
-                          </div>
-                          <div className="text-[11px] text-gray-500 tabular-nums">
-                            {order.phone} ·{' '}
-                            {order.deliveryZone === 'brahmanbaria'
-                              ? lang === 'bn'
-                                ? 'ব্রাহ্মণবাড়িয়া'
-                                : 'Brahmanbaria'
-                              : lang === 'bn'
-                                ? 'বাইরে'
-                                : 'Outside'}
-                          </div>
-                        </td>
-                        <td className="py-2.5 pr-3 whitespace-nowrap">
-                          <span className="inline-flex items-center gap-1.5 font-semibold text-gray-700">
-                            <span className={`w-2 h-2 rounded-full ${STATUS_DOT[order.status]}`} />
-                            {STATUS_LABEL[order.status][lang]}
-                          </span>
-                        </td>
-                        <td className="py-2.5 text-right font-extrabold text-[#111827] tabular-nums whitespace-nowrap">
-                          {formatBdt(order.total, lang)}
-                        </td>
-                      </tr>
-                    ))}
+                    {recentOrders.map((order) => {
+                      const meta = statusMeta(order.status);
+                      return (
+                        <tr key={order.orderId} className="hover:bg-[#F8FAFC]">
+                          <td className="py-2.5 pr-3 font-mono font-bold text-[#111827] whitespace-nowrap">
+                            {order.orderId}
+                          </td>
+                          <td className="py-2.5 pr-3">
+                            <div className="font-semibold text-[#111827] truncate max-w-[160px]">
+                              {order.customerName}
+                            </div>
+                            <div className="text-[11px] text-gray-500 tabular-nums">
+                              {order.phone}
+                            </div>
+                          </td>
+                          <td className="py-2.5 pr-3 whitespace-nowrap">
+                            <span className="inline-flex items-center gap-1.5 font-semibold text-gray-700">
+                              <span className={`w-2 h-2 rounded-full ${meta.dot}`} />
+                              {meta.label}
+                            </span>
+                          </td>
+                          <td className="py-2.5 text-right font-extrabold text-[#111827] tabular-nums whitespace-nowrap">
+                            {formatBdt(order.total, lang)}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

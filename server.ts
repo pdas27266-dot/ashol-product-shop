@@ -158,6 +158,8 @@ const DATA_DIR = process.env.VERCEL
   : path.resolve(process.cwd(), '.data');
 const DATA_FILE = path.resolve(DATA_DIR, 'accounts.json');
 
+const ERP_DATA_FILE = path.resolve(DATA_DIR, 'erp.json');
+
 const BD_PHONE_REGEX = /^(?:\+?88)?01[3-9]\d{8}$/;
 const USERNAME_REGEX = /^[a-zA-Z0-9._-]{3,30}$/;
 const ORDER_ID_REGEX = /^APS-\d{6}-\d{4}$/;
@@ -167,15 +169,19 @@ const VALID_BANNER_ACTIONS = new Set<HeroBannerActionType>(['shop', 'category', 
 const VALID_ORDER_STATUSES = new Set<OrderStatus>([
   'pending',
   'confirmed',
+  'ready_to_ship',
+  'hold',
   'shipped',
   'delivered',
   'cancelled',
+  'returned',
 ]);
 
 const VALID_EXPENSE_CATEGORIES = new Set<ExpenseCategory>([
   'packaging',
   'marketing',
   'courier',
+  'payment_gateway',
   'restock',
   'other',
 ]);
@@ -987,6 +993,187 @@ app.use(express.json({ limit: '3mb' }));
   app.get('/api/settings', (_req: Request, res: Response) => {
     res.json({ settings: toPublicSettings(storeDb.settings) });
   });
+
+  function loadErpJson(): Record<string, unknown> {
+    try {
+      if (!fs.existsSync(ERP_DATA_FILE)) return {};
+      const parsed = JSON.parse(fs.readFileSync(ERP_DATA_FILE, 'utf8')) as unknown;
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function saveErpJson(next: Record<string, unknown>): void {
+    ensureDataDir();
+    const resolved = path.resolve(ERP_DATA_FILE);
+    if (!resolved.startsWith(DATA_DIR + path.sep)) {
+      throw new Error('Invalid ERP storage path');
+    }
+    const tmp = `${resolved}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
+    fs.renameSync(tmp, resolved);
+  }
+
+  // GET /api/erp/state (Public-safe ERP subset for storefront, full bundle for authenticated admin/moderator)
+  app.get('/api/erp/state', async (req: Request, res: Response) => {
+    const raw = loadErpJson();
+    const header = req.headers.authorization;
+    if (header && header.startsWith('Bearer ')) {
+      const token = header.slice('Bearer '.length).trim();
+      const access = await resolvePanelAccessFromToken(token);
+      if (access) {
+        res.json({ state: raw });
+        return;
+      }
+    }
+    res.json({
+      state: {
+        cmsPages: Array.isArray(raw.cmsPages) ? raw.cmsPages : undefined,
+        landingPages: Array.isArray(raw.landingPages) ? raw.landingPages : undefined,
+        reviews: Array.isArray(raw.reviews) ? raw.reviews : undefined,
+        coupons: Array.isArray(raw.coupons) ? raw.coupons : undefined,
+        extendedSettings:
+          raw.extendedSettings && typeof raw.extendedSettings === 'object'
+            ? raw.extendedSettings
+            : undefined,
+        productExtras:
+          raw.productExtras && typeof raw.productExtras === 'object'
+            ? raw.productExtras
+            : undefined,
+        categoryExtras:
+          raw.categoryExtras && typeof raw.categoryExtras === 'object'
+            ? raw.categoryExtras
+            : undefined,
+      },
+    });
+  });
+
+  // PUT /api/erp/state (Authenticated panel persistence for extended ERP data)
+  app.put('/api/erp/state', requirePanelPermission('any'), (req: AuthedRequest, res: Response) => {
+    const incoming = req.body?.state;
+    if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+      res.status(400).json({ error: 'Invalid ERP state payload.' });
+      return;
+    }
+    saveErpJson(incoming as Record<string, unknown>);
+    res.json({ ok: true });
+  });
+
+  // POST /api/erp/public-event (Records storefront reviews, incomplete orders, search logs, landing views)
+  app.post('/api/erp/public-event', authRateLimit, (req: Request, res: Response) => {
+    const kind = typeof req.body?.kind === 'string' ? req.body.kind : '';
+    const payload =
+      req.body?.payload && typeof req.body.payload === 'object'
+        ? (req.body.payload as Record<string, unknown>)
+        : null;
+    if (!payload) {
+      res.status(400).json({ error: 'Invalid event payload.' });
+      return;
+    }
+    const raw = loadErpJson();
+    if (kind === 'review' && typeof payload.id === 'string') {
+      const list = Array.isArray(raw.reviews) ? [...raw.reviews] : [];
+      list.unshift(payload);
+      raw.reviews = list.slice(0, 300);
+      saveErpJson(raw);
+    } else if (kind === 'incomplete' && typeof payload.id === 'string') {
+      const list = Array.isArray(raw.incompleteOrders)
+        ? (raw.incompleteOrders as Record<string, unknown>[]).filter((x) => x.id !== payload.id)
+        : [];
+      list.unshift(payload);
+      raw.incompleteOrders = list.slice(0, 200);
+      saveErpJson(raw);
+    } else if (kind === 'search' && typeof payload.query === 'string') {
+      const list = Array.isArray(raw.searchLogs) ? [...raw.searchLogs] : [];
+      list.unshift(payload);
+      raw.searchLogs = list.slice(0, 500);
+      saveErpJson(raw);
+    } else if (kind === 'landing_view' && typeof payload.slug === 'string') {
+      const list = Array.isArray(raw.landingPages)
+        ? (raw.landingPages as Record<string, unknown>[]).map((lp) =>
+            lp.slug === payload.slug ? { ...lp, views: Number(lp.views || 0) + 1 } : lp
+          )
+        : [];
+      if (list.length > 0) {
+        raw.landingPages = list;
+        saveErpJson(raw);
+      }
+    }
+    res.json({ ok: true });
+  });
+
+  // POST /api/admin/courier/book (Steadfast / Pathao / RedX parcel booking with env-key support)
+  app.post(
+    '/api/admin/courier/book',
+    requirePanelPermission('manageOrders'),
+    async (req: AuthedRequest, res: Response) => {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const provider =
+        body.provider === 'pathao' || body.provider === 'redx' ? body.provider : 'steadfast';
+      const orderId = typeof body.orderId === 'string' ? body.orderId.trim() : '';
+      const customerName = typeof body.customerName === 'string' ? body.customerName.trim() : '';
+      const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
+      const address = typeof body.address === 'string' ? body.address.trim() : '';
+      const codAmount = Math.max(0, Math.round(Number(body.codAmount || 0)));
+
+      if (!orderId || !customerName || !phone || !address) {
+        res.status(400).json({ error: 'Order ID, customer name, phone, and address are required.' });
+        return;
+      }
+
+      // Optional live Steadfast API integration when server env vars are configured
+      if (
+        provider === 'steadfast' &&
+        process.env.STEADFAST_API_KEY &&
+        process.env.STEADFAST_SECRET_KEY &&
+        body.sandboxMode !== true
+      ) {
+        try {
+          const sfRes = await fetch('https://portal.packzy.com/api/v1/create_order', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Api-Key': process.env.STEADFAST_API_KEY,
+              'Secret-Key': process.env.STEADFAST_SECRET_KEY,
+            },
+            body: JSON.stringify({
+              invoice: orderId,
+              recipient_name: customerName,
+              recipient_phone: phone,
+              recipient_address: address,
+              cod_amount: codAmount,
+              note: typeof body.note === 'string' ? body.note : '',
+            }),
+          });
+          if (sfRes.ok) {
+            const sfData = (await sfRes.json()) as {
+              consignment?: { consignment_id?: string | number; tracking_code?: string };
+            };
+            const consignmentId = String(
+              sfData.consignment?.consignment_id || `SF-${Date.now().toString(36).toUpperCase()}`
+            );
+            const trackingCode = String(sfData.consignment?.tracking_code || consignmentId);
+            res.status(201).json({ liveApi: true, provider, consignmentId, trackingCode });
+            return;
+          }
+        } catch {
+          // Fallback to clean sandbox consignment below
+        }
+      }
+
+      const prefix = provider === 'steadfast' ? 'SF' : provider === 'pathao' ? 'PT' : 'RX';
+      const rand = crypto.randomInt(100000, 999999);
+      const consignmentId = `${prefix}${rand}`;
+      const trackingCode = `${prefix}-${orderId.slice(-4)}-${rand}`;
+      res.status(201).json({ liveApi: false, provider, consignmentId, trackingCode });
+    }
+  );
 
   // GET /robots.txt (Search Engine Crawler Instructions — protects /api/ and /admin)
   app.get('/robots.txt', (req: Request, res: Response) => {
@@ -2363,6 +2550,10 @@ app.use(express.json({ limit: '3mb' }));
         accountType: 'registered',
         orderCount: 0,
         deliveredCount: 0,
+        cancelledCount: 0,
+        successRatePercent: 100,
+        riskLevel: 'low',
+        blocked: false,
         totalSpent: 0,
         preferredZone: acc.deliveryZone,
         lastOrderIso: acc.createdAtIso,
@@ -2388,6 +2579,10 @@ app.use(express.json({ limit: '3mb' }));
           accountType: 'guest',
           orderCount: 0,
           deliveredCount: 0,
+          cancelledCount: 0,
+          successRatePercent: 100,
+          riskLevel: 'low',
+          blocked: false,
           totalSpent: 0,
           preferredZone: order.deliveryZone,
           lastOrderIso: order.createdAtIso,
@@ -2396,13 +2591,23 @@ app.use(express.json({ limit: '3mb' }));
         map.set(key, entry);
       }
 
-      if (order.status !== 'cancelled') {
+      if (order.status === 'cancelled' || order.status === 'returned') {
+        entry.cancelledCount += 1;
+      } else {
         entry.orderCount += 1;
         entry.totalSpent += order.total;
       }
       if (order.status === 'delivered') {
         entry.deliveredCount += 1;
       }
+      const finalized = entry.deliveredCount + entry.cancelledCount;
+      entry.successRatePercent = finalized > 0 ? Math.round((entry.deliveredCount / finalized) * 100) : 100;
+      entry.riskLevel =
+        entry.cancelledCount >= 3 || (finalized >= 2 && entry.successRatePercent < 40)
+          ? 'high'
+          : entry.cancelledCount >= 1 && entry.successRatePercent < 75
+            ? 'medium'
+            : 'low';
       if (order.createdAtIso > entry.lastOrderIso) {
         entry.lastOrderIso = order.createdAtIso;
         entry.preferredZone = order.deliveryZone;

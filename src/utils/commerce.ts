@@ -161,6 +161,8 @@ export function resolveCartLines(cart: CartItem[], catalog: Product[]): CartLine
       product,
       quantity: clampedQty,
       lineTotal: product.price * clampedQty,
+      selectedSize: item.selectedSize,
+      selectedColor: item.selectedColor,
     });
   }
   return lines;

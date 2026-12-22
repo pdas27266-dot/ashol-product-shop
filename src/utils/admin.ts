@@ -61,20 +61,29 @@ export function canAccessAdminSection(
   }
   switch (section) {
     case 'overview':
+    case 'help':
       return (
         access.permissions.manageOrders ||
         access.permissions.manageProducts ||
         access.permissions.viewFinance
       );
     case 'orders':
+    case 'incomplete':
+    case 'customers':
+    case 'courier':
       return access.permissions.manageOrders;
     case 'products':
     case 'banners':
+    case 'reviews':
+    case 'marketing':
       return access.permissions.manageProducts;
     case 'finance':
       return access.permissions.viewFinance;
     case 'moderators':
     case 'seo':
+    case 'content':
+    case 'sms':
+    case 'system':
       return false; // Strictly Super Admin (pdas27266@gmail.com) ONLY
     default:
       return false;

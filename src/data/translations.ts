@@ -298,8 +298,11 @@ export const TRANSLATIONS: Record<Language, StoreTranslations> = {
     statuses: {
       pending: 'Order Confirmed · Preparing Shipment',
       confirmed: 'Verified & Packed',
+      ready_to_ship: 'Ready to Ship',
       shipped: 'Out for Delivery',
       delivered: 'Delivered',
+      hold: 'On Hold',
+      returned: 'Returned',
       cancelled: 'Cancelled',
     },
   },
@@ -456,8 +459,11 @@ export const TRANSLATIONS: Record<Language, StoreTranslations> = {
     statuses: {
       pending: 'অর্ডার কনফার্ম · প্যাকিং চলছে',
       confirmed: 'ভেরিফায়েড ও প্যাকড',
+      ready_to_ship: 'শিপের জন্য প্রস্তুত',
       shipped: 'ডেলিভারির পথে',
       delivered: 'ডেলিভারি সম্পন্ন',
+      hold: 'হোল্ড',
+      returned: 'রিটার্ন হয়েছে',
       cancelled: 'বাতিল হয়েছে',
     },
   },

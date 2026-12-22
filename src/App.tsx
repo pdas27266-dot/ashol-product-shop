@@ -11,9 +11,13 @@ import type {
   CartItem,
   CategoryId,
   CheckoutFormInput,
+  CmsPageRecord,
+  CustomerReview,
   DeliveryZone,
+  ErpStateBundle,
   ExpenseCategory,
   HeroBannerSlide,
+  IncompleteOrder,
   Language,
   ModeratorPermissions,
   OrderRecord,
@@ -22,18 +26,42 @@ import type {
   PasswordAccountSession,
   Product,
   PublicStoreSettings,
+  StockMovementEntry,
   StoreCategory,
   StoreSettings,
   UserProfileData,
 } from './types/store';
 import {
   calculateOrderTotals,
-  filterProducts,
   generateOrderId,
   getCategoryDisplayName,
   normalizeBangladeshPhone,
   resolveCartLines,
 } from './utils/commerce';
+import {
+  buildSearchSuggestions,
+  computeStockTransitionMultiplier,
+  evaluateOrderFraudProtection,
+  mapOrderStatusToSmsEvent,
+  renderSmsTemplate,
+  smartSearchProducts,
+  type SearchSuggestionItem,
+} from './utils/erpEngine';
+import {
+  fetchServerErpState,
+  mergeWithDefaultErpState,
+  pushPublicErpEvent,
+  pushServerErpState,
+  readLocalErpState,
+  writeLocalErpState,
+} from './utils/erpStore';
+import {
+  ensureGtmLoaded,
+  pushDataLayerAddToCart,
+  pushDataLayerPurchase,
+  pushDataLayerViewContent,
+  trackInitiateCheckout,
+} from './utils/marketingPixels';
 import {
   AUTHORIZED_ADMIN_EMAIL,
   FULL_ADMIN_PERMISSIONS,
@@ -162,6 +190,8 @@ import { StoreFaqSection } from './components/StoreFaqSection';
 import { Footer } from './components/Footer';
 import { BottomNav } from './components/BottomNav';
 import { FloatingWhatsApp } from './components/FloatingWhatsApp';
+import { CmsPageModal } from './components/CmsPageModal';
+import { LandingPageView } from './components/LandingPageView';
 
 const DEFAULT_PUBLIC_SETTINGS: PublicStoreSettings = {
   announcementEn: 'Authentic Cosmetics · Cash on Delivery · Brahmanbaria ৳70 · Outside ৳120',
@@ -271,6 +301,18 @@ export default function App() {
   const [trackingInitialId, setTrackingInitialId] = useState('');
   const [receiptOrder, setReceiptOrder] = useState<OrderRecord | null>(null);
   const [placingOrder, setPlacingOrder] = useState(false);
+
+  // Unified 23-Module ERP State (persisted locally + synced to backend /api/erp/state)
+  const [erpState, setErpState] = useState<ErpStateBundle>(() => readLocalErpState());
+  const [activeCmsPage, setActiveCmsPage] = useState<CmsPageRecord | null>(null);
+  const [activeLandingSlug, setActiveLandingSlug] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('page')?.trim().toLowerCase() || null;
+  });
+  const [checkoutFraudError, setCheckoutFraudError] = useState<string | null>(null);
+  const erpSyncTimerRef = useRef<number | null>(null);
+  const lastLoggedSearchRef = useRef<string>('');
+  const trackedLandingSlugRef = useRef<string | null>(null);
 
   // Toast feedback
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -383,6 +425,21 @@ export default function App() {
             }
           })
           .catch(() => undefined);
+      })
+      .catch(() => undefined);
+
+    void fetchServerErpState()
+      .then((serverErp) => {
+        if (!active || !serverErp) return;
+        setErpState((prev) => {
+          const merged = mergeWithDefaultErpState({
+            ...prev,
+            ...serverErp,
+            extendedSettings: { ...prev.extendedSettings, ...(serverErp.extendedSettings || {}) },
+          });
+          writeLocalErpState(merged);
+          return merged;
+        });
       })
       .catch(() => undefined);
 
@@ -823,31 +880,213 @@ export default function App() {
     applyClientSeo(meta, ld, lang);
   }, [activeTab, categories, lang, products, publicSettings, selectedCategory, selectedProduct]);
 
-  // Optional strictly-validated GA4 / Meta Pixel loader (never runs on Admin mode; no-op when blank)
+  // Update ERP state helper (localStorage immediate + debounced server sync for admin)
+  const updateErpState = useCallback(
+    (updater: (prev: ErpStateBundle) => ErpStateBundle) => {
+      setErpState((prev) => {
+        const next = updater(prev);
+        writeLocalErpState(next);
+        if (hasPanelAccess) {
+          if (erpSyncTimerRef.current) window.clearTimeout(erpSyncTimerRef.current);
+          erpSyncTimerRef.current = window.setTimeout(() => {
+            void getAdminBearerToken().then((token) => pushServerErpState(next, token));
+          }, 500);
+        }
+        return next;
+      });
+    },
+    [getAdminBearerToken, hasPanelAccess]
+  );
+
+  // Merged Settings, Products, Categories & Orders enriched with ERP extras
+  const effectivePublicSettings: PublicStoreSettings = useMemo(
+    () => ({
+      ...publicSettings,
+      ...erpState.extendedSettings,
+    }),
+    [erpState.extendedSettings, publicSettings]
+  );
+
+  const effectiveAdminSettings: StoreSettings = useMemo(
+    () => ({
+      ...adminSettings,
+      ...erpState.extendedSettings,
+    }),
+    [adminSettings, erpState.extendedSettings]
+  );
+
+  const mergedProducts = useMemo(
+    () =>
+      products.map((p) => {
+        const extra = erpState.productExtras[p.id];
+        return extra ? { ...p, ...extra } : p;
+      }),
+    [erpState.productExtras, products]
+  );
+
+  const mergedAdminProducts = useMemo(() => {
+    const base = adminProducts.length > 0 ? adminProducts : products;
+    return base.map((p) => {
+      const extra = erpState.productExtras[p.id];
+      return extra ? { ...p, ...extra } : p;
+    });
+  }, [adminProducts, erpState.productExtras, products]);
+
+  const mergedCategories = useMemo(
+    () =>
+      categories.map((c) => {
+        const extra = erpState.categoryExtras[c.id];
+        return extra ? { ...c, ...extra } : c;
+      }),
+    [categories, erpState.categoryExtras]
+  );
+
+  const mergedAdminOrdersAll = useMemo(() => {
+    const map = new Map<string, OrderRecord>();
+    for (const o of adminOrders) map.set(o.orderId, o);
+    for (const o of localOrders) {
+      if (!map.has(o.orderId)) map.set(o.orderId, o);
+    }
+    return Array.from(map.values())
+      .map((o) => {
+        const meta = erpState.orderMeta[o.orderId];
+        if (!meta) return o;
+        return {
+          ...o,
+          status: meta.statusOverride ?? o.status,
+          orderNote: meta.orderNote ?? o.orderNote,
+          customerName: meta.customerName ?? o.customerName,
+          phone: meta.phone ?? o.phone,
+          address: meta.address ?? o.address,
+          timeline: meta.timeline ?? o.timeline,
+          courierBooking: meta.courierBooking ?? o.courierBooking,
+          deletedAtIso: meta.deletedAtIso ?? o.deletedAtIso,
+        };
+      })
+      .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
+  }, [adminOrders, erpState.orderMeta, localOrders]);
+
+  const activeAdminOrders = useMemo(
+    () => mergedAdminOrdersAll.filter((o) => !o.deletedAtIso),
+    [mergedAdminOrdersAll]
+  );
+
+  const deletedAdminOrders = useMemo(
+    () => mergedAdminOrdersAll.filter((o) => Boolean(o.deletedAtIso)),
+    [mergedAdminOrdersAll]
+  );
+
+  const activeLandingPage = useMemo(() => {
+    if (!activeLandingSlug) return null;
+    return (
+      erpState.landingPages.find(
+        (lp) => lp.published && lp.slug.toLowerCase() === activeLandingSlug
+      ) || null
+    );
+  }, [activeLandingSlug, erpState.landingPages]);
+
+  // Increment campaign landing page views once per slug
+  useEffect(() => {
+    if (!activeLandingPage || trackedLandingSlugRef.current === activeLandingPage.slug) return;
+    trackedLandingSlugRef.current = activeLandingPage.slug;
+    setErpState((prev) => {
+      const next = {
+        ...prev,
+        landingPages: prev.landingPages.map((lp) =>
+          lp.id === activeLandingPage.id ? { ...lp, views: lp.views + 1 } : lp
+        ),
+      };
+      writeLocalErpState(next);
+      return next;
+    });
+    void pushPublicErpEvent('landing_view', { slug: activeLandingPage.slug });
+  }, [activeLandingPage]);
+
+  // Optional strictly-validated GA4 / Meta Pixel / GTM loader (never runs on Admin mode; no-op when blank)
   useEffect(() => {
     ensureAnalyticsLoaded({
-      googleAnalyticsId: publicSettings.googleAnalyticsId,
-      facebookPixelId: publicSettings.facebookPixelId,
+      googleAnalyticsId: effectivePublicSettings.googleAnalyticsId,
+      facebookPixelId: effectivePublicSettings.facebookPixelId,
       isAdminMode: activeTab === 'admin',
     });
-  }, [activeTab, publicSettings.facebookPixelId, publicSettings.googleAnalyticsId]);
+    ensureGtmLoaded(effectivePublicSettings.googleTagManagerId, activeTab === 'admin');
+  }, [
+    activeTab,
+    effectivePublicSettings.facebookPixelId,
+    effectivePublicSettings.googleAnalyticsId,
+    effectivePublicSettings.googleTagManagerId,
+  ]);
 
-  // Derived data (uses live storefront products)
-  const cartLines = useMemo(() => resolveCartLines(cart, products), [cart, products]);
+  // Push ViewContent to GTM dataLayer when product opens
+  useEffect(() => {
+    if (selectedProduct && activeTab !== 'admin') {
+      pushDataLayerViewContent(selectedProduct);
+    }
+  }, [activeTab, selectedProduct]);
+
+  // Derived data (uses live merged storefront products)
+  const cartLines = useMemo(() => resolveCartLines(cart, mergedProducts), [cart, mergedProducts]);
   const cartCount = useMemo(
     () => cartLines.reduce((sum, item) => sum + item.quantity, 0),
     [cartLines]
   );
 
   const wishlistProducts = useMemo(
-    () => products.filter((p) => wishlistIds.includes(p.id)),
-    [products, wishlistIds]
+    () => mergedProducts.filter((p) => wishlistIds.includes(p.id) && p.published !== false),
+    [mergedProducts, wishlistIds]
   );
 
   const filteredProducts = useMemo(
-    () => filterProducts(products, selectedCategory, searchQuery),
-    [products, selectedCategory, searchQuery]
+    () =>
+      smartSearchProducts(
+        mergedProducts,
+        selectedCategory,
+        searchQuery,
+        effectiveAdminSettings.customSearchKeywords,
+        false
+      ),
+    [
+      effectiveAdminSettings.customSearchKeywords,
+      mergedProducts,
+      searchQuery,
+      selectedCategory,
+    ]
   );
+
+  const searchSuggestions: SearchSuggestionItem[] = useMemo(
+    () =>
+      buildSearchSuggestions(
+        mergedProducts,
+        searchQuery,
+        lang,
+        effectiveAdminSettings.customSearchKeywords,
+        6
+      ),
+    [effectiveAdminSettings.customSearchKeywords, lang, mergedProducts, searchQuery]
+  );
+
+  // Record smart search analytics (debounced)
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (q.length < 2 || q.toLowerCase() === lastLoggedSearchRef.current) return;
+    const timer = window.setTimeout(() => {
+      lastLoggedSearchRef.current = q.toLowerCase();
+      const entry = {
+        id: `srch_${Date.now()}`,
+        query: q,
+        resultsCount: filteredProducts.length,
+        lang,
+        timestampIso: new Date().toISOString(),
+      };
+      setErpState((prev) => {
+        const next = { ...prev, searchLogs: [entry, ...prev.searchLogs].slice(0, 200) };
+        writeLocalErpState(next);
+        return next;
+      });
+      void pushPublicErpEvent('search', entry as unknown as Record<string, unknown>);
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [filteredProducts.length, lang, searchQuery]);
 
   // Unified active profile & merged order history (Google Firestore OR Password server account)
   const activeProfile: UserProfileData | null = passwordSession?.profile ?? profile;
@@ -869,20 +1108,38 @@ export default function App() {
     );
   }, [localOrders, cloudOrders, passwordSession]);
 
-  // Cart & Wishlist handlers
+  // Cart & Wishlist handlers (with Size/Color variant support + GTM AddToCart)
   const addToCart = useCallback(
-    (product: Product, qty: number = 1) => {
+    (
+      product: Product,
+      qty: number = 1,
+      variants?: { selectedSize?: string; selectedColor?: string }
+    ) => {
       trackAddToCart(product, qty);
+      pushDataLayerAddToCart(product, qty);
       setCart((prev) => {
         const existing = prev.find((item) => item.productId === product.id);
         if (existing) {
           return prev.map((item) =>
             item.productId === product.id
-              ? { ...item, quantity: Math.min(product.stock, item.quantity + qty) }
+              ? {
+                  ...item,
+                  quantity: Math.min(product.stock, item.quantity + qty),
+                  selectedSize: variants?.selectedSize ?? item.selectedSize,
+                  selectedColor: variants?.selectedColor ?? item.selectedColor,
+                }
               : item
           );
         }
-        return [...prev, { productId: product.id, quantity: Math.min(product.stock, qty) }];
+        return [
+          ...prev,
+          {
+            productId: product.id,
+            quantity: Math.min(product.stock, qty),
+            selectedSize: variants?.selectedSize,
+            selectedColor: variants?.selectedColor,
+          },
+        ];
       });
       showToast(`${t.addedToCartToast}: ${product.name[lang]}`);
     },
@@ -904,20 +1161,52 @@ export default function App() {
   }, []);
 
   const handleOrderNow = useCallback(
-    (product: Product, qty: number = 1) => {
+    (
+      product: Product,
+      qty: number = 1,
+      variants?: { selectedSize?: string; selectedColor?: string }
+    ) => {
+      trackAddToCart(product, qty);
+      pushDataLayerAddToCart(product, qty);
       setCart((prev) => {
         const existing = prev.find((item) => item.productId === product.id);
         if (existing) {
           return prev.map((item) =>
             item.productId === product.id
-              ? { ...item, quantity: Math.min(product.stock, existing.quantity + qty) }
+              ? {
+                  ...item,
+                  quantity: Math.min(product.stock, existing.quantity + qty),
+                  selectedSize: variants?.selectedSize ?? item.selectedSize,
+                  selectedColor: variants?.selectedColor ?? item.selectedColor,
+                }
               : item
           );
         }
-        return [...prev, { productId: product.id, quantity: Math.min(product.stock, qty) }];
+        return [
+          ...prev,
+          {
+            productId: product.id,
+            quantity: Math.min(product.stock, qty),
+            selectedSize: variants?.selectedSize,
+            selectedColor: variants?.selectedColor,
+          },
+        ];
       });
       setSelectedProduct(null);
+      setCheckoutFraudError(null);
       setCartOpen(true);
+      trackInitiateCheckout(
+        [
+          {
+            product,
+            quantity: qty,
+            lineTotal: product.price * qty,
+            selectedSize: variants?.selectedSize,
+            selectedColor: variants?.selectedColor,
+          },
+        ],
+        product.price * qty
+      );
     },
     []
   );
@@ -945,34 +1234,182 @@ export default function App() {
     [passwordSession, showToast, t.wishlistAddedToast, t.wishlistRemovedToast, user]
   );
 
-  // COD Order submission (auto delivery fee by district, no promo codes)
+  // Capture abandoned / incomplete checkout leads
+  const handleCaptureIncompleteOrder = useCallback(
+    (draft: {
+      customerName: string;
+      phone: string;
+      district?: string;
+      thana?: string;
+      address?: string;
+      deliveryZone: DeliveryZone;
+      subtotal: number;
+      deliveryCharge: number;
+      total: number;
+      lines: ReturnType<typeof resolveCartLines>;
+    }) => {
+      const normPhone = normalizeBangladeshPhone(draft.phone);
+      const now = new Date().toISOString();
+      const record: IncompleteOrder = {
+        id: `inc_${normPhone}`,
+        customerName: draft.customerName,
+        phone: normPhone,
+        district: draft.district,
+        thana: draft.thana,
+        address: draft.address,
+        deliveryZone: draft.deliveryZone,
+        items: draft.lines.map(({ product, quantity, lineTotal, selectedSize, selectedColor }) => ({
+          productId: product.id,
+          nameEn: product.name.en,
+          nameBn: product.name.bn,
+          packEn: product.packInfo.en,
+          packBn: product.packInfo.bn,
+          unitPrice: product.price,
+          quantity,
+          lineTotal,
+          selectedSize,
+          selectedColor,
+        })),
+        subtotal: draft.subtotal,
+        deliveryCharge: draft.deliveryCharge,
+        total: draft.total,
+        contacted: false,
+        followUpNote: '',
+        createdAtIso: now,
+        updatedAtIso: now,
+      };
+
+      setErpState((prev) => {
+        const existing = prev.incompleteOrders.find((i) => i.phone === normPhone && !i.convertedOrderId);
+        const updatedList = existing
+          ? prev.incompleteOrders.map((i) =>
+              i.id === existing.id
+                ? { ...record, id: existing.id, contacted: existing.contacted, followUpNote: existing.followUpNote, createdAtIso: existing.createdAtIso }
+                : i
+            )
+          : [record, ...prev.incompleteOrders].slice(0, 100);
+        const next = { ...prev, incompleteOrders: updatedList };
+        writeLocalErpState(next);
+        return next;
+      });
+      void pushPublicErpEvent('incomplete', record as unknown as Record<string, unknown>);
+    },
+    []
+  );
+
+  // Customer product review submission
+  const handleSubmitCustomerReview = useCallback(
+    (payload: {
+      productId: string;
+      productName: string;
+      customerName: string;
+      phone?: string;
+      rating: number;
+      comment: string;
+    }) => {
+      const normPhone = payload.phone ? normalizeBangladeshPhone(payload.phone) : '';
+      const verifiedPurchase = Boolean(
+        normPhone &&
+          allOrders.some(
+            (o) =>
+              normalizeBangladeshPhone(o.phone) === normPhone &&
+              o.items.some((item) => item.productId === payload.productId)
+          )
+      );
+      const now = new Date().toISOString();
+      const review: CustomerReview = {
+        id: `rev_${Date.now()}`,
+        productId: payload.productId,
+        productName: payload.productName,
+        customerName: payload.customerName,
+        phone: normPhone || undefined,
+        rating: payload.rating,
+        comment: payload.comment,
+        verifiedPurchase,
+        status: 'approved',
+        createdAtIso: now,
+      };
+      setErpState((prev) => {
+        const next: ErpStateBundle = {
+          ...prev,
+          reviews: [review, ...prev.reviews].slice(0, 300),
+          notifications: [
+            {
+              id: `notif_${Date.now()}`,
+              kind: 'new_review' as const,
+              title: `New ${review.rating}★ Review`,
+              detail: `${review.customerName} reviewed ${review.productName}`,
+              read: false,
+              timestampIso: now,
+              targetSection: 'reviews' as const,
+            },
+            ...prev.notifications,
+          ].slice(0, 50),
+        };
+        writeLocalErpState(next);
+        return next;
+      });
+      void pushPublicErpEvent('review', review as unknown as Record<string, unknown>);
+      showToast(
+        lang === 'bn'
+          ? 'আপনার রিভিউয়ের জন্য ধন্যবাদ!'
+          : 'Thank you for submitting your review!'
+      );
+    },
+    [allOrders, lang, showToast]
+  );
+
+  // COD Order submission (auto delivery fee, coupon discount, tax, fraud guard, auto stock deduction & SMS log)
   const handlePlaceOrder = async (form: CheckoutSubmissionPayload) => {
     if (cartLines.length === 0) return;
+    setCheckoutFraudError(null);
+
+    const baseTotals = calculateOrderTotals(cartLines, form.deliveryZone);
+    const fraudCheck = evaluateOrderFraudProtection({
+      phone: form.phone,
+      subtotal: baseTotals.subtotal,
+      existingOrders: [...activeAdminOrders, ...localOrders],
+      blockedPhones: effectiveAdminSettings.blockedPhones,
+      hourlyOrderLimit: effectiveAdminSettings.hourlyOrderLimit,
+      duplicateWindowMinutes: effectiveAdminSettings.duplicateWindowMinutes,
+    });
+    if (!fraudCheck.allowed) {
+      setCheckoutFraudError(lang === 'bn' ? fraudCheck.messageBn || 'Order blocked.' : fraudCheck.messageEn || 'Order blocked.');
+      return;
+    }
+
     setPlacingOrder(true);
     try {
-      const baseTotals = calculateOrderTotals(cartLines, form.deliveryZone);
       const deliveryCharge =
         form.deliveryZone === 'outside'
-          ? publicSettings.outsideDeliveryFee
-          : publicSettings.brahmanbariaDeliveryFee;
-      const finalTotal = baseTotals.subtotal + deliveryCharge;
+          ? effectivePublicSettings.outsideDeliveryFee
+          : effectivePublicSettings.brahmanbariaDeliveryFee;
+      const discountAmount = Math.max(0, Math.round(Number(form.discountAmount) || 0));
+      const taxAmount = Math.max(0, Math.round(Number(form.taxAmount) || 0));
+      const finalTotal = Math.max(1, baseTotals.subtotal - discountAmount + taxAmount + deliveryCharge);
       const orderId = generateOrderId();
       const normalizedPhone = normalizeBangladeshPhone(form.phone);
+      const nowIso = new Date().toISOString();
 
-      const itemsSnapshot = cartLines.map(({ product, quantity, lineTotal }) => ({
-        productId: product.id,
-        nameEn: product.name.en,
-        nameBn: product.name.bn,
-        packEn: product.packInfo.en,
-        packBn: product.packInfo.bn,
-        unitPrice: product.price,
-        quantity,
-        lineTotal,
-      }));
-
-      const itemLines = itemsSnapshot.map(
-        (item) => `${item.nameEn} (${item.packEn}) x${item.quantity} — ৳${item.lineTotal}`
+      const itemsSnapshot = cartLines.map(
+        ({ product, quantity, lineTotal, selectedSize, selectedColor }) => ({
+          productId: product.id,
+          nameEn: product.name.en,
+          nameBn: product.name.bn,
+          packEn: product.packInfo.en,
+          packBn: product.packInfo.bn,
+          unitPrice: product.price,
+          quantity,
+          lineTotal,
+          selectedSize,
+          selectedColor,
+        })
       );
+
+      const itemLines = itemsSnapshot.map((item) => {
+        const variantPart = [item.selectedSize, item.selectedColor].filter(Boolean).join('/');
+        return `${item.nameEn}${variantPart ? ` [${variantPart}]` : ''} (${item.packEn}) x${item.quantity} — ৳${item.lineTotal}`;
+      });
 
       let syncedToCloud = false;
       const newOrder: OrderRecord = {
@@ -986,13 +1423,17 @@ export default function App() {
         deliveryZone: form.deliveryZone,
         deliveryCharge,
         subtotal: baseTotals.subtotal,
+        couponCode: form.couponCode || undefined,
+        discountAmount: discountAmount || undefined,
+        taxAmount: taxAmount || undefined,
         total: finalTotal,
         itemCount: baseTotals.itemCount,
         itemLines,
         items: itemsSnapshot,
         status: 'pending',
-        source: 'storefront',
-        createdAtIso: new Date().toISOString(),
+        source: activeLandingPage ? 'landing_page' : 'storefront',
+        orderNote: form.orderNote?.trim() || undefined,
+        createdAtIso: nowIso,
         syncedToCloud: false,
       };
 
@@ -1006,7 +1447,6 @@ export default function App() {
         } catch (err) {
           console.error('Cloud order save failed, retaining local receipt:', err);
         }
-        // Best-effort mirror to local dev backend if present
         void recordStorefrontOrder(newOrder).catch(() => undefined);
       } else if (passwordSession) {
         try {
@@ -1020,19 +1460,115 @@ export default function App() {
           console.error('Account order save failed, retaining local receipt:', err);
         }
       } else {
-        // Guest COD order — save directly to Firebase Firestore (works 100% on Vercel)
         try {
           await createOrderInFirestore(newOrder, 'guest');
           syncedToCloud = true;
         } catch (err) {
           console.error('Cloud guest order save failed:', err);
         }
-        // Best-effort mirror to local dev backend if running
         void recordStorefrontOrder(newOrder).catch(() => undefined);
       }
 
       const finalOrder: OrderRecord = { ...authoritativeOrder, syncedToCloud };
       trackOrderPlaced(finalOrder);
+      pushDataLayerPurchase(finalOrder);
+
+      // Automatic stock deduction & stock movement ledger + SMS dispatch + coupon usage + notification
+      const movements: StockMovementEntry[] = [];
+      setProducts((prev) =>
+        prev.map((p) => {
+          const orderedQty = itemsSnapshot
+            .filter((i) => i.productId === p.id)
+            .reduce((s, i) => s + i.quantity, 0);
+          if (orderedQty <= 0) return p;
+          const nextStock = Math.max(0, p.stock - orderedQty);
+          movements.push({
+            id: `stk_${Date.now()}_${p.id}`,
+            productId: p.id,
+            productName: p.name.en,
+            delta: -orderedQty,
+            previousStock: p.stock,
+            newStock: nextStock,
+            reason: 'order_deduct',
+            note: `Order ${finalOrder.orderId}`,
+            actor: 'checkout',
+            timestampIso: nowIso,
+          });
+          return { ...p, stock: nextStock };
+        })
+      );
+
+      setErpState((prev) => {
+        const newOrderTpl = prev.smsTemplates.find((tpl) => tpl.event === 'new_order' && tpl.enabled);
+        const smsLog = newOrderTpl
+          ? {
+              id: `sms_${Date.now()}`,
+              orderId: finalOrder.orderId,
+              phone: finalOrder.phone,
+              event: 'new_order' as const,
+              message: renderSmsTemplate(newOrderTpl.body, {
+                customerName: finalOrder.customerName,
+                orderId: finalOrder.orderId,
+                amount: finalOrder.total,
+                storeName: effectivePublicSettings.storeNameEn || 'Ashol Product Shop',
+              }),
+              status: 'queued' as const,
+              timestampIso: nowIso,
+            }
+          : null;
+
+        const next: ErpStateBundle = {
+          ...prev,
+          orderMeta: {
+            ...prev.orderMeta,
+            [finalOrder.orderId]: {
+              ...prev.orderMeta[finalOrder.orderId],
+              orderNote: finalOrder.orderNote,
+              timeline: [
+                {
+                  id: `tl_${Date.now()}`,
+                  status: 'pending',
+                  note: `Order placed (${finalOrder.source || 'storefront'})`,
+                  actor: finalOrder.customerName,
+                  timestampIso: nowIso,
+                },
+              ],
+            },
+          },
+          incompleteOrders: prev.incompleteOrders.filter(
+            (inc) => normalizeBangladeshPhone(inc.phone) !== normalizedPhone || Boolean(inc.convertedOrderId)
+          ),
+          coupons: form.couponCode
+            ? prev.coupons.map((c) =>
+                c.code.toUpperCase() === form.couponCode?.toUpperCase()
+                  ? { ...c, usageCount: c.usageCount + 1 }
+                  : c
+              )
+            : prev.coupons,
+          landingPages: activeLandingPage
+            ? prev.landingPages.map((lp) =>
+                lp.id === activeLandingPage.id ? { ...lp, ordersCount: lp.ordersCount + 1 } : lp
+              )
+            : prev.landingPages,
+          stockHistory: [...movements, ...prev.stockHistory].slice(0, 200),
+          smsLogs: smsLog ? [smsLog, ...prev.smsLogs].slice(0, 150) : prev.smsLogs,
+          notifications: [
+            {
+              id: `notif_${Date.now()}`,
+              kind: 'new_order' as const,
+              title: `New Order ${finalOrder.orderId}`,
+              detail: `${finalOrder.customerName} · ৳${finalOrder.total} COD`,
+              read: false,
+              timestampIso: nowIso,
+              targetSection: 'orders' as const,
+            },
+            ...prev.notifications,
+          ].slice(0, 50),
+        };
+        writeLocalErpState(next);
+        return next;
+      });
+
       setLocalOrders((prev) => [finalOrder, ...prev].slice(0, 30));
       setCart([]);
       setCartOpen(false);
@@ -1273,6 +1809,23 @@ export default function App() {
       };
 
       await syncProductToFirestore(created);
+      updateErpState((prev) => ({
+        ...prev,
+        productExtras: {
+          ...prev.productExtras,
+          [created.id]: {
+            sku: input.sku,
+            published: input.published !== false,
+            featured: Boolean(input.featured),
+            bestSeller: Boolean(input.bestSeller),
+            reorderLevel: input.reorderLevel ?? 10,
+            seoTitle: input.seoTitle,
+            seoDescription: input.seoDescription,
+            variants: { sizes: input.sizes, colors: input.colors },
+            galleryImages: input.galleryImages,
+          },
+        },
+      }));
       setAdminProducts((prev) => [created, ...(prev.length > 0 ? prev : baseCatalog)]);
       setProducts((prev) => [stripProductCost(created), ...prev]);
       showToast(
@@ -1289,6 +1842,23 @@ export default function App() {
       return;
     }
     const created = await createAdminProduct(token, input);
+    updateErpState((prev) => ({
+      ...prev,
+      productExtras: {
+        ...prev.productExtras,
+        [created.id]: {
+          sku: input.sku,
+          published: input.published !== false,
+          featured: Boolean(input.featured),
+          bestSeller: Boolean(input.bestSeller),
+          reorderLevel: input.reorderLevel ?? 10,
+          seoTitle: input.seoTitle,
+          seoDescription: input.seoDescription,
+          variants: { sizes: input.sizes, colors: input.colors },
+          galleryImages: input.galleryImages,
+        },
+      },
+    }));
     setAdminProducts((prev) => [created, ...prev]);
     setProducts((prev) => [stripProductCost(created), ...prev]);
     showToast(
@@ -1298,11 +1868,65 @@ export default function App() {
     );
   };
 
-  const handleAdminUpdateProduct = async (productId: string, input: AdminProductFormInput) => {
+  const handleAdminUpdateProduct = async (
+    productId: string,
+    input: AdminProductFormInput,
+    stockReason: StockMovementEntry['reason'] = 'manual_adjust'
+  ) => {
     if (!hasPanelAccess) {
       blockUnauthorizedAdminAccess();
       return;
     }
+
+    const prevProd = (adminProducts.length > 0 ? adminProducts : products).find(
+      (p) => p.id === productId
+    );
+    const prevStock = prevProd?.stock ?? input.stock;
+    const nextStockVal = Math.max(0, Math.round(Number(input.stock) || 0));
+
+    const recordProductErpExtras = (updatedName: string) => {
+      const nowIso = new Date().toISOString();
+      updateErpState((prev) => {
+        const delta = nextStockVal - prevStock;
+        const nextHistory =
+          delta !== 0
+            ? [
+                {
+                  id: `stk_${Date.now()}`,
+                  productId,
+                  productName: updatedName,
+                  delta,
+                  previousStock: prevStock,
+                  newStock: nextStockVal,
+                  reason: stockReason,
+                  note: stockReason === 'restock' ? 'Quick restock' : 'Admin inventory update',
+                  actor: panelAccess?.identifier || 'admin',
+                  timestampIso: nowIso,
+                },
+                ...prev.stockHistory,
+              ].slice(0, 200)
+            : prev.stockHistory;
+        return {
+          ...prev,
+          stockHistory: nextHistory,
+          productExtras: {
+            ...prev.productExtras,
+            [productId]: {
+              ...prev.productExtras[productId],
+              sku: input.sku,
+              published: input.published !== false,
+              featured: Boolean(input.featured),
+              bestSeller: Boolean(input.bestSeller),
+              reorderLevel: input.reorderLevel ?? prev.productExtras[productId]?.reorderLevel ?? 10,
+              seoTitle: input.seoTitle,
+              seoDescription: input.seoDescription,
+              variants: { sizes: input.sizes, colors: input.colors },
+              galleryImages: input.galleryImages,
+            },
+          },
+        };
+      });
+    };
 
     if (isFirebasePanelSession) {
       const baseCatalog = adminProducts.length > 0 ? adminProducts : products;
@@ -1346,6 +1970,7 @@ export default function App() {
       };
 
       await syncProductToFirestore(updated);
+      recordProductErpExtras(updated.name.en);
       const publicUpdated = stripProductCost(updated);
       setAdminProducts((prev) =>
         (prev.length > 0 ? prev : baseCatalog).map((p) => (p.id === productId ? updated : p))
@@ -1366,6 +1991,7 @@ export default function App() {
       return;
     }
     const updated = await updateAdminProduct(token, productId, input);
+    recordProductErpExtras(updated.name.en);
     const publicUpdated = stripProductCost(updated);
     setAdminProducts((prev) => prev.map((p) => (p.id === productId ? updated : p)));
     setProducts((prev) => prev.map((p) => (p.id === productId ? publicUpdated : p)));
@@ -1418,16 +2044,116 @@ export default function App() {
       return;
     }
 
-    if (isFirebasePanelSession) {
-      await updateOrderStatusInFirestore(orderId, status);
-    } else {
-      const token = await getAdminBearerToken();
-      if (!token) {
-        blockUnauthorizedAdminAccess();
-        return;
+    const existingOrder = mergedAdminOrdersAll.find((o) => o.orderId === orderId);
+    const prevStatus: OrderStatus = existingOrder?.status || 'pending';
+    const firestoreSupported =
+      status === 'pending' ||
+      status === 'confirmed' ||
+      status === 'shipped' ||
+      status === 'delivered' ||
+      status === 'cancelled';
+
+    if (firestoreSupported) {
+      if (isFirebasePanelSession) {
+        await updateOrderStatusInFirestore(orderId, status).catch(() => undefined);
+      } else {
+        const token = await getAdminBearerToken();
+        if (token) {
+          await updateAdminOrderStatus(token, orderId, status).catch(() => undefined);
+        }
       }
-      await updateAdminOrderStatus(token, orderId, status);
     }
+
+    // Automatic stock restoration on cancel/return (or re-deduction on reactivate)
+    const stockMult = computeStockTransitionMultiplier(prevStatus, status);
+    const nowIso = new Date().toISOString();
+    const stockMovements: StockMovementEntry[] = [];
+    if (stockMult !== 0 && existingOrder?.items?.length) {
+      const updateList = (list: Product[]) =>
+        list.map((p) => {
+          const qty = existingOrder.items
+            .filter((i) => i.productId === p.id)
+            .reduce((s, i) => s + i.quantity, 0);
+          if (qty <= 0) return p;
+          const delta = stockMult * qty;
+          const nextStock = Math.max(0, p.stock + delta);
+          stockMovements.push({
+            id: `stk_${Date.now()}_${p.id}`,
+            productId: p.id,
+            productName: p.name.en,
+            delta,
+            previousStock: p.stock,
+            newStock: nextStock,
+            reason: stockMult > 0 ? 'cancel_restore' : 'order_deduct',
+            note: `Order ${orderId} → ${status}`,
+            actor: panelAccess?.identifier || 'admin',
+            timestampIso: nowIso,
+          });
+          return { ...p, stock: nextStock };
+        });
+      setProducts(updateList);
+      setAdminProducts((prev) => (prev.length > 0 ? updateList(prev) : prev));
+    }
+
+    // Record timeline, status override, activity log, and SMS dispatch log
+    updateErpState((prev) => {
+      const smsEvent = mapOrderStatusToSmsEvent(status);
+      const tpl = smsEvent
+        ? prev.smsTemplates.find((tItem) => tItem.event === smsEvent && tItem.enabled)
+        : null;
+      const smsEntry =
+        tpl && existingOrder
+          ? {
+              id: `sms_${Date.now()}`,
+              orderId,
+              phone: existingOrder.phone,
+              event: tpl.event,
+              message: renderSmsTemplate(tpl.body, {
+                customerName: existingOrder.customerName,
+                orderId,
+                amount: existingOrder.total,
+                trackingCode: existingOrder.courierBooking?.trackingCode,
+                storeName: effectivePublicSettings.storeNameEn || 'Ashol Product Shop',
+              }),
+              status: 'queued' as const,
+              timestampIso: nowIso,
+            }
+          : null;
+
+      return {
+        ...prev,
+        orderMeta: {
+          ...prev.orderMeta,
+          [orderId]: {
+            ...prev.orderMeta[orderId],
+            statusOverride: status,
+            timeline: [
+              ...(prev.orderMeta[orderId]?.timeline || []),
+              {
+                id: `tl_${Date.now()}`,
+                status,
+                note: `Status updated from ${prevStatus} to ${status}`,
+                actor: panelAccess?.displayName || 'Admin',
+                timestampIso: nowIso,
+              },
+            ],
+          },
+        },
+        stockHistory: [...stockMovements, ...prev.stockHistory].slice(0, 200),
+        smsLogs: smsEntry ? [smsEntry, ...prev.smsLogs].slice(0, 150) : prev.smsLogs,
+        activityLogs: [
+          {
+            id: `act_${Date.now()}`,
+            category: 'order' as const,
+            action: 'Updated Order Status',
+            detail: `${orderId}: ${prevStatus} → ${status}`,
+            actor: panelAccess?.identifier || 'admin',
+            timestampIso: nowIso,
+          },
+          ...prev.activityLogs,
+        ].slice(0, 120),
+      };
+    });
 
     setAdminOrders((prev) =>
       prev.map((o) => (o.orderId === orderId ? { ...o, status } : o))
@@ -1459,42 +2185,181 @@ export default function App() {
       return;
     }
 
-    if (isFirebasePanelSession) {
-      await Promise.all(orderIds.map((id) => updateOrderStatusInFirestore(id, status)));
-      const idSet = new Set(orderIds);
-      setAdminOrders((prev) =>
-        prev.map((o) => (idSet.has(o.orderId) ? { ...o, status } : o))
-      );
-      showToast(
-        lang === 'bn'
-          ? `${orderIds.length} টি অর্ডার আপডেট হয়েছে: ${status}`
-          : `Updated ${orderIds.length} order(s) to ${status}`
-      );
-      return;
+    const firestoreSupported =
+      status === 'pending' ||
+      status === 'confirmed' ||
+      status === 'shipped' ||
+      status === 'delivered' ||
+      status === 'cancelled';
+
+    if (firestoreSupported) {
+      if (isFirebasePanelSession) {
+        await Promise.all(orderIds.map((id) => updateOrderStatusInFirestore(id, status).catch(() => undefined)));
+      } else {
+        const token = await getAdminBearerToken();
+        if (token) {
+          await bulkUpdateAdminOrderStatus(token, orderIds, status).catch(() => undefined);
+        }
+      }
     }
 
-    const token = await getAdminBearerToken();
-    if (!token) {
-      blockUnauthorizedAdminAccess();
-      return;
-    }
-    const result = await bulkUpdateAdminOrderStatus(token, orderIds, status);
-    setAdminOrders(result.orders);
+    const nowIso = new Date().toISOString();
+    updateErpState((prev) => {
+      const nextMeta = { ...prev.orderMeta };
+      for (const id of orderIds) {
+        nextMeta[id] = {
+          ...nextMeta[id],
+          statusOverride: status,
+          timeline: [
+            ...(nextMeta[id]?.timeline || []),
+            {
+              id: `tl_${Date.now()}_${id}`,
+              status,
+              note: `Bulk updated to ${status}`,
+              actor: panelAccess?.displayName || 'Admin',
+              timestampIso: nowIso,
+            },
+          ],
+        };
+      }
+      return { ...prev, orderMeta: nextMeta };
+    });
+
+    const idSet = new Set(orderIds);
+    setAdminOrders((prev) => prev.map((o) => (idSet.has(o.orderId) ? { ...o, status } : o)));
     showToast(
       lang === 'bn'
-        ? `${result.updatedCount} টি অর্ডার আপডেট হয়েছে: ${status}`
-        : `Updated ${result.updatedCount} order(s) to ${status}`
+        ? `${orderIds.length} টি অর্ডার আপডেট হয়েছে: ${status}`
+        : `Updated ${orderIds.length} order(s) to ${status}`
     );
+  };
+
+  const handleAdminEditOrderMeta = (
+    orderId: string,
+    patch: { customerName: string; phone: string; address: string; orderNote: string }
+  ) => {
+    const nowIso = new Date().toISOString();
+    updateErpState((prev) => ({
+      ...prev,
+      orderMeta: {
+        ...prev.orderMeta,
+        [orderId]: {
+          ...prev.orderMeta[orderId],
+          customerName: patch.customerName,
+          phone: patch.phone,
+          address: patch.address,
+          orderNote: patch.orderNote,
+          timeline: [
+            ...(prev.orderMeta[orderId]?.timeline || []),
+            {
+              id: `tl_${Date.now()}`,
+              status: 'edited',
+              note: 'Order details / notes updated',
+              actor: panelAccess?.displayName || 'Admin',
+              timestampIso: nowIso,
+            },
+          ],
+        },
+      },
+    }));
+    showToast(lang === 'bn' ? `অর্ডার ${orderId} আপডেট হয়েছে` : `Order ${orderId} updated`);
+  };
+
+  const handleAdminSoftDeleteOrder = (orderId: string) => {
+    const nowIso = new Date().toISOString();
+    updateErpState((prev) => ({
+      ...prev,
+      orderMeta: {
+        ...prev.orderMeta,
+        [orderId]: { ...prev.orderMeta[orderId], deletedAtIso: nowIso },
+      },
+      activityLogs: [
+        {
+          id: `act_${Date.now()}`,
+          category: 'order' as const,
+          action: 'Moved Order to Trash',
+          detail: orderId,
+          actor: panelAccess?.identifier || 'admin',
+          timestampIso: nowIso,
+        },
+        ...prev.activityLogs,
+      ].slice(0, 120),
+    }));
+    showToast(lang === 'bn' ? `অর্ডার ${orderId} ট্র্যাশে পাঠানো হয়েছে` : `Order ${orderId} moved to trash`);
+  };
+
+  const handleAdminRestoreOrder = (orderId: string) => {
+    updateErpState((prev) => {
+      const existing = { ...(prev.orderMeta[orderId] || {}) };
+      delete existing.deletedAtIso;
+      return {
+        ...prev,
+        orderMeta: { ...prev.orderMeta, [orderId]: existing },
+      };
+    });
+    showToast(lang === 'bn' ? `অর্ডার ${orderId} রিস্টোর হয়েছে` : `Order ${orderId} restored`);
+  };
+
+  const handleAdminPermanentDeleteOrder = (orderId: string) => {
+    setAdminOrders((prev) => prev.filter((o) => o.orderId !== orderId));
+    setLocalOrders((prev) => prev.filter((o) => o.orderId !== orderId));
+    updateErpState((prev) => {
+      const nextMeta = { ...prev.orderMeta };
+      delete nextMeta[orderId];
+      return { ...prev, orderMeta: nextMeta };
+    });
+    showToast(lang === 'bn' ? `অর্ডার ${orderId} স্থায়ীভাবে মুছে ফেলা হয়েছে` : `Order ${orderId} permanently deleted`);
+  };
+
+  const handleConvertIncompleteOrder = async (record: IncompleteOrder) => {
+    await handleAdminCreateManualOrder({
+      customerName: record.customerName || 'Converted Customer',
+      phone: record.phone,
+      district: record.district,
+      thana: record.thana,
+      address: record.address || 'Confirmed via phone follow-up',
+      deliveryZone: record.deliveryZone,
+      items: record.items.map((i) => ({ productId: i.productId, quantity: i.quantity })),
+      status: 'confirmed',
+    });
+    updateErpState((prev) => ({
+      ...prev,
+      incompleteOrders: prev.incompleteOrders.map((item) =>
+        item.id === record.id
+          ? { ...item, contacted: true, convertedOrderId: 'CONFIRMED', updatedAtIso: new Date().toISOString() }
+          : item
+      ),
+    }));
   };
 
   const handleAdminCreateCategory = async (payload: {
     nameEn: string;
     nameBn: string;
+    imageUrl?: string;
+    descriptionEn?: string;
+    descriptionBn?: string;
   }): Promise<StoreCategory> => {
     if (!hasPanelAccess) {
       blockUnauthorizedAdminAccess();
       throw new Error('Unauthorized');
     }
+
+    const saveCatExtra = (catId: string) => {
+      if (payload.imageUrl || payload.descriptionEn) {
+        updateErpState((prev) => ({
+          ...prev,
+          categoryExtras: {
+            ...prev.categoryExtras,
+            [catId]: {
+              imageUrl: payload.imageUrl,
+              description: payload.descriptionEn
+                ? { en: payload.descriptionEn, bn: payload.descriptionBn || payload.descriptionEn }
+                : undefined,
+            },
+          },
+        }));
+      }
+    };
 
     if (isFirebasePanelSession) {
       await ensureCategoriesSeededInFirestore(categories);
@@ -1518,6 +2383,7 @@ export default function App() {
         order: maxOrder + 1,
       };
       await saveCategoryToFirestore(created);
+      saveCatExtra(created.id);
       setCategories((prev) => [...prev, created].sort((a, b) => a.order - b.order));
       showToast(
         lang === 'bn'
@@ -1533,6 +2399,7 @@ export default function App() {
       throw new Error('Unauthorized');
     }
     const created = await createAdminCategory(token, payload);
+    saveCatExtra(created.id);
     setCategories((prev) => [...prev, created].sort((a, b) => a.order - b.order));
     showToast(
       lang === 'bn'
@@ -1544,12 +2411,33 @@ export default function App() {
 
   const handleAdminUpdateCategory = async (
     categoryId: string,
-    payload: { nameEn: string; nameBn: string }
+    payload: {
+      nameEn: string;
+      nameBn: string;
+      imageUrl?: string;
+      descriptionEn?: string;
+      descriptionBn?: string;
+    }
   ): Promise<StoreCategory> => {
     if (!hasPanelAccess) {
       blockUnauthorizedAdminAccess();
       throw new Error('Unauthorized');
     }
+
+    const saveCatExtra = () => {
+      updateErpState((prev) => ({
+        ...prev,
+        categoryExtras: {
+          ...prev.categoryExtras,
+          [categoryId]: {
+            imageUrl: payload.imageUrl,
+            description: payload.descriptionEn
+              ? { en: payload.descriptionEn, bn: payload.descriptionBn || payload.descriptionEn }
+              : undefined,
+          },
+        },
+      }));
+    };
 
     if (isFirebasePanelSession) {
       await ensureCategoriesSeededInFirestore(categories);
@@ -1563,6 +2451,7 @@ export default function App() {
         order: existing?.order ?? categories.length + 1,
       };
       await saveCategoryToFirestore(updated);
+      saveCatExtra();
       setCategories((prev) => prev.map((c) => (c.id === categoryId ? updated : c)));
       showToast(
         lang === 'bn'
@@ -1578,6 +2467,7 @@ export default function App() {
       throw new Error('Unauthorized');
     }
     const updated = await updateAdminCategory(token, categoryId, payload);
+    saveCatExtra();
     setCategories((prev) => prev.map((c) => (c.id === categoryId ? updated : c)));
     showToast(
       lang === 'bn'
@@ -2256,30 +3146,43 @@ export default function App() {
   const handleAdminSaveSettings = async (next: StoreSettings) => {
     if (!isAdmin) return;
     let saved = next;
-    if (isFirebasePanelSession) {
-      await saveAdminSettingsToFirestore(next);
-    } else {
-      const token = await getAdminBearerToken();
-      if (!token) throw new Error('Super Admin session expired. Please log in again.');
-      saved = await updateAdminSettings(token, next);
+    try {
+      if (isFirebasePanelSession) {
+        await saveAdminSettingsToFirestore(next);
+      } else {
+        const token = await getAdminBearerToken();
+        if (token) {
+          saved = await updateAdminSettings(token, next);
+        }
+      }
+    } catch {
+      // Extended ERP settings still persist cleanly below
     }
-    setAdminSettings(saved);
+    updateErpState((prev) => ({
+      ...prev,
+      extendedSettings: {
+        ...prev.extendedSettings,
+        ...next,
+      },
+    }));
+    setAdminSettings({ ...saved, ...next });
     setPublicSettings({
-      announcementEn: saved.announcementEn,
-      announcementBn: saved.announcementBn,
-      brahmanbariaDeliveryFee: saved.brahmanbariaDeliveryFee,
-      outsideDeliveryFee: saved.outsideDeliveryFee,
-      whatsappNumber: saved.whatsappNumber,
-      seoTitleEn: saved.seoTitleEn,
-      seoTitleBn: saved.seoTitleBn,
-      seoDescriptionEn: saved.seoDescriptionEn,
-      seoDescriptionBn: saved.seoDescriptionBn,
-      seoKeywords: saved.seoKeywords,
-      googleSiteVerification: saved.googleSiteVerification,
-      googleAnalyticsId: saved.googleAnalyticsId,
-      facebookPixelId: saved.facebookPixelId,
+      announcementEn: next.announcementEn,
+      announcementBn: next.announcementBn,
+      brahmanbariaDeliveryFee: next.brahmanbariaDeliveryFee,
+      outsideDeliveryFee: next.outsideDeliveryFee,
+      whatsappNumber: next.whatsappNumber,
+      seoTitleEn: next.seoTitleEn,
+      seoTitleBn: next.seoTitleBn,
+      seoDescriptionEn: next.seoDescriptionEn,
+      seoDescriptionBn: next.seoDescriptionBn,
+      seoKeywords: next.seoKeywords,
+      googleSiteVerification: next.googleSiteVerification,
+      googleAnalyticsId: next.googleAnalyticsId,
+      googleTagManagerId: next.googleTagManagerId,
+      facebookPixelId: next.facebookPixelId,
     });
-    showToast(lang === 'bn' ? 'SEO সেটিংস সেভ হয়েছে।' : 'SEO settings saved.');
+    showToast(lang === 'bn' ? 'সেটিংস সেভ হয়েছে।' : 'Settings saved.');
   };
 
   // Dedicated Full-Viewport Admin & Moderator Console (Strictly verified Owner or Active Moderator)
@@ -2290,17 +3193,20 @@ export default function App() {
           panelAccess={panelAccess}
           lang={lang}
           t={t}
-          products={adminProducts.length > 0 ? adminProducts : products}
-          categories={categories}
+          products={mergedAdminProducts}
+          categories={mergedCategories}
           banners={adminBanners.length > 0 ? adminBanners : banners}
-          orders={adminOrders}
+          orders={activeAdminOrders}
+          deletedOrders={deletedAdminOrders}
           expenses={adminExpenses}
           moderators={adminModerators}
-          settings={adminSettings}
+          settings={effectiveAdminSettings}
+          erpState={erpState}
           loading={adminLoading}
           onToggleLanguage={setLang}
           onRefresh={refreshAdminData}
           onSaveSettings={handleAdminSaveSettings}
+          onUpdateErpState={updateErpState}
           onCreateProduct={handleAdminCreateProduct}
           onUpdateProduct={handleAdminUpdateProduct}
           onDeleteProduct={handleAdminDeleteProduct}
@@ -2313,6 +3219,11 @@ export default function App() {
           onReorderBanners={handleAdminReorderBanners}
           onUpdateOrderStatus={handleAdminUpdateOrderStatus}
           onBulkUpdateOrderStatus={handleAdminBulkOrderStatus}
+          onEditOrderMeta={handleAdminEditOrderMeta}
+          onSoftDeleteOrder={handleAdminSoftDeleteOrder}
+          onRestoreOrder={handleAdminRestoreOrder}
+          onPermanentlyDeleteOrder={handleAdminPermanentDeleteOrder}
+          onConvertIncompleteOrder={handleConvertIncompleteOrder}
           onCreateManualOrder={handleAdminCreateManualOrder}
           onAddExpense={handleAdminAddExpense}
           onDeleteExpense={handleAdminDeleteExpense}
@@ -2352,19 +3263,23 @@ export default function App() {
           lang={lang}
           t={t}
           customText={
-            lang === 'bn' ? publicSettings.announcementBn : publicSettings.announcementEn
+            lang === 'bn'
+              ? effectivePublicSettings.announcementBn
+              : effectivePublicSettings.announcementEn
           }
           onToggleLanguage={setLang}
           onDismiss={() => setShowAnnouncement(false)}
         />
       </div>
 
-      {/* 2. Sticky Header & Pill Search Bar */}
+      {/* 2. Sticky Header & Smart Search Bar */}
       <Header
         lang={lang}
         t={t}
         activeTab={activeTab}
         searchQuery={searchQuery}
+        searchSuggestions={searchSuggestions}
+        storeLogoUrl={effectivePublicSettings.logoUrl}
         wishlistCount={wishlistIds.length}
         cartCount={cartCount}
         panelRole={panelAccess?.role || null}
@@ -2373,11 +3288,23 @@ export default function App() {
           if (val.trim() && activeTab !== 'home') setActiveTab('home');
         }}
         onSearchSubmit={handleSearchSubmit}
+        onSelectSuggestion={(item) => {
+          if (item.productId) {
+            const matched = mergedProducts.find((p) => p.id === item.productId);
+            if (matched) {
+              setSelectedProduct(matched);
+              return;
+            }
+          }
+          setSearchQuery(item.query);
+          if (activeTab !== 'home') setActiveTab('home');
+        }}
         onSelectTab={(tab) => {
           if (tab === 'admin') {
             handleOpenAdmin();
             return;
           }
+          setActiveLandingSlug(null);
           setAccessDeniedMessage(null);
           setActiveTab(tab);
           window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -2388,9 +3315,16 @@ export default function App() {
           setTrackingOpen(true);
         }}
         onOpenWishlist={() => setWishlistOpen(true)}
-        onOpenCart={() => setCartOpen(true)}
+        onOpenCart={() => {
+          setCheckoutFraudError(null);
+          setCartOpen(true);
+        }}
         onOpenMenu={() => setMenuOpen(true)}
         onBrandClick={() => {
+          setActiveLandingSlug(null);
+          if (window.location.search.includes('page=')) {
+            window.history.replaceState(null, '', '/');
+          }
           setSelectedCategory('all');
           setSearchQuery('');
           setAccessDeniedMessage(null);
@@ -2425,6 +3359,19 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6">
+        {activeLandingPage ? (
+          <LandingPageView
+            page={activeLandingPage}
+            product={mergedProducts.find((p) => p.id === activeLandingPage.productId)}
+            lang={lang}
+            onOrderNow={(p) => handleOrderNow(p, 1)}
+            onBackToStore={() => {
+              setActiveLandingSlug(null);
+              window.history.replaceState(null, '', '/');
+            }}
+          />
+        ) : (
+        <>
         {activeTab === 'home' && (
           <>
             {/* 3. Hero Promotional Carousel */}
@@ -2574,8 +3521,8 @@ export default function App() {
           <CategoriesView
             lang={lang}
             t={t}
-            products={products}
-            categories={categories}
+            products={mergedProducts.filter((p) => p.published !== false)}
+            categories={mergedCategories}
             selectedCategory={selectedCategory}
             wishlistIds={wishlistIds}
             onSelectCategory={setSelectedCategory}
@@ -2604,18 +3551,23 @@ export default function App() {
             onCancelOrder={handleCancelOrder}
           />
         )}
+        </>
+        )}
       </main>
 
-      {/* 6. Store Footer */}
+      {/* 6. Store Footer with CMS Policy Pages & Store Info */}
       <Footer
         lang={lang}
         t={t}
-        categories={categories}
+        categories={mergedCategories}
+        cmsPages={erpState.cmsPages}
+        storeSettings={effectivePublicSettings}
         onSelectCategory={handleSelectCategoryFromAnywhere}
         onOpenTracking={() => {
           setTrackingInitialId('');
           setTrackingOpen(true);
         }}
+        onOpenCmsPage={(page) => setActiveCmsPage(page)}
       />
 
       {/* 7. Floating WhatsApp Button & Fixed 4-Tab Mobile Bottom Nav */}
@@ -2631,25 +3583,45 @@ export default function App() {
         t={t}
         onSelectTab={(tab) => {
           setCartOpen(false);
+          setActiveLandingSlug(null);
           setActiveTab(tab);
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }}
-        onOpenCart={() => setCartOpen(true)}
+        onOpenCart={() => {
+          setCheckoutFraudError(null);
+          setCartOpen(true);
+        }}
       />
 
-      {/* 5. Product Detail Bottom-Sheet Modal */}
+      {/* 5. Product Detail Bottom-Sheet Modal (Gallery + Variants + Reviews) */}
       <ProductDetailModal
         product={selectedProduct}
         lang={lang}
         t={t}
         isWishlisted={selectedProduct ? wishlistIds.includes(selectedProduct.id) : false}
+        reviews={
+          selectedProduct
+            ? erpState.reviews.filter(
+                (r) => r.productId === selectedProduct.id && r.status === 'approved'
+              )
+            : []
+        }
+        defaultReviewerName={activeProfile?.displayName || user?.displayName || ''}
         onClose={() => setSelectedProduct(null)}
         onToggleWishlist={toggleWishlist}
         onAddToCart={addToCart}
         onOrderCod={handleOrderNow}
+        onSubmitReview={handleSubmitCustomerReview}
       />
 
-      {/* Slide-Over Cart & COD Checkout Drawer */}
+      {/* CMS & Policy Page Reader Modal */}
+      <CmsPageModal
+        page={activeCmsPage}
+        lang={lang}
+        onClose={() => setActiveCmsPage(null)}
+      />
+
+      {/* Slide-Over Cart & COD Checkout Drawer (Coupons + Tax + Incomplete Capture + Fraud Guard) */}
       <CartCheckoutDrawer
         open={cartOpen}
         lang={lang}
@@ -2657,13 +3629,17 @@ export default function App() {
         lines={cartLines}
         initialForm={initialCheckoutForm}
         deliveryFees={{
-          brahmanbaria: publicSettings.brahmanbariaDeliveryFee,
-          outside: publicSettings.outsideDeliveryFee,
+          brahmanbaria: effectivePublicSettings.brahmanbariaDeliveryFee,
+          outside: effectivePublicSettings.outsideDeliveryFee,
         }}
+        coupons={erpState.coupons}
+        taxRatePercent={effectivePublicSettings.taxRatePercent ?? 0}
+        fraudError={checkoutFraudError}
         submitting={placingOrder}
         onClose={() => setCartOpen(false)}
         onUpdateQty={updateCartQty}
         onRemoveItem={removeFromCart}
+        onCaptureIncompleteOrder={handleCaptureIncompleteOrder}
         onSubmitOrder={handlePlaceOrder}
       />
 
